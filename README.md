@@ -84,7 +84,7 @@ boxes when `instance` is omitted).
 | `addons_list` | List installed addons or return the details of one addon (`admin`). |
 | `addon_set_enabled` | Enable or disable one addon (`admin`). |
 | `addon_execute` | Execute one addon with an optional params string (`admin`). |
-| `settings_get` | Read one setting by id or list all settings (`admin`). |
+| `settings_get` | Read one setting by id or list all settings at the expert level (`admin`). |
 | `settings_set` | Change one setting's value (`admin`). |
 | `system_power` | Reboot, shutdown, suspend, hibernate or quit Kodi (`admin`). |
 
@@ -109,12 +109,13 @@ subtitle/audio tools add a top-level `audio`/`subtitle` summary. The audio tools
 `volume`/`mute`/`unmute` return `{ "muted", "volume" }` (`volume` also adds the
 `min`/`max` bounds), and `notify` returns its confirmation echo. The read tools
 (`searchmedia`, `contributors`, `getplaylist`, `history`) return their own paged
-result envelopes, and `audio_and_subtitle_info` returns the stream-details
-envelope. The library, Jellyfin, addon, settings and power tools each return a
-small acknowledgement object stating what was done, such as `{ "video",
-"audio" }`, `{ "library_id", "mode" }`, `{ "total", "addons" }`, `{ "id",
-"value" }` or `{ "action" }`, described inline in each tool's description and
-output schema.
+result envelopes, `audio_and_subtitle_info` returns the stream-details envelope,
+and `addons_list` and `settings_get` return data envelopes, `{ "total",
+"addons": [ … ] }` and `{ "total", "settings": [ … ] }`. The mutation tools in
+the library, Jellyfin, addon, settings and power groups return a small
+acknowledgement object stating what was done, such as `{ "video", "audio" }`,
+`{ "library_id", "mode" }`, `{ "id", "value" }` or `{ "action" }`, described
+inline in each tool's description and output schema.
 
 Every offered tool declares these shapes as an MCP `outputSchema`
 (spec revision 2025-06-18) and mirrors each successful result as
@@ -183,7 +184,9 @@ internet.
 There are two ways to add a box. The simplest is to **let the AI do it**: once
 the MCP server is loaded, just tell the assistant about your Kodi — its address
 and login — and it registers the instance for you through the `instances` tool
-(`set`), writing the entry into the config file.
+(`set`), writing the entry into the config file. The `instances` tool requires
+the `admin` profile: `light`, the default, cannot do setup, so start the server
+with `MCP_KODI_PROFILE=admin` for this step.
 
 You can also **do it by hand**, by editing `config.json` directly. Hand-editing
 avoids handing the password to the assistant:
@@ -226,9 +229,12 @@ written back atomically when the `instances` tool changes it.
 **No config file?** A single box can be defined entirely from the environment.
 With `KODI_HOST` set, the server replaces the configured instances with one
 synthetic instance named `env` (made the default) built from `KODI_HOST`,
-`KODI_AUTH`, `KODI_SCHEME`, and `-k` in `KODI_CURL_OPTS` (→ `insecure`). Without
-`KODI_HOST`, `KODI_AUTH`, `KODI_SCHEME` and `KODI_CURL_OPTS` adjust the default
-instance in place, creating one named `default` when no file was loaded.
+`KODI_AUTH`, `KODI_SCHEME`, and `-k` in `KODI_CURL_OPTS` (→ `insecure`). When
+`KODI_HOST` is set and the other Kodi variables are absent, the new `env`
+instance inherits the former default's `auth`, `scheme` and `insecure`
+settings; `allow_rpc` is never inherited. Without `KODI_HOST`, `KODI_AUTH`,
+`KODI_SCHEME` and `KODI_CURL_OPTS` adjust the default instance in place,
+creating one named `default` when no file was loaded.
 `MCP_KODI_PROFILE` selects the tool profile (`light` or `admin`, matched
 case-insensitively; see Tool profiles). With neither a file nor env, the server
 starts with an empty config rather than exiting; tool calls then fail with a
@@ -274,16 +280,18 @@ living room?"* (`nowplaying`), *"find Pink Floyd's Animals and play it"* (`searc
 ## Container image
 
 The `Dockerfile` builds a runtime image with `/app/src/mcp-kodi` and the Python
-`mcp-proxy` package (`mcp-proxy==0.15.4`). The C server itself is stdio-only;
-the container's `mcp-proxy` wrapper exposes it over Streamable HTTP at `/mcp`.
-The image runs as uid 1000 with `/bin/sh`.
+`mcp-proxy` package (`mcp-proxy==0.15.4`). The C server itself is stdio-only,
+and the Dockerfile's default command runs it directly as a stdio server.
+Streamable HTTP requires the `mcp-proxy` command shown below or another command
+override; the wrapper exposes the server at `/mcp`. The image runs as uid 1000
+with `/bin/sh`.
 
 The deployment runs the image with these commands; the light profile listens on
 port 8080 and the admin profile on port 8081 with its own `--allowed-host`:
 
 ```sh
-sh -c 'export KODI_AUTH=$KODI_USER:$KODI_PASSWORD; exec mcp-proxy --pass-environment --host=0.0.0.0 --port 8080 --allowed-host kodi-mcp-light.servarr.svc.cluster.local:8080 -- /app/src/mcp-kodi'
-sh -c 'export MCP_KODI_PROFILE=admin; export KODI_AUTH=$KODI_USER:$KODI_PASSWORD; exec mcp-proxy --pass-environment --host=0.0.0.0 --port 8081 --allowed-host kodi-mcp-admin.servarr.svc.cluster.local:8081 -- /app/src/mcp-kodi'
+sh -c 'export KODI_AUTH="$KODI_USER:$KODI_PASSWORD"; exec mcp-proxy --pass-environment --host=0.0.0.0 --port 8080 --allowed-host kodi-mcp-light.servarr.svc.cluster.local:8080 -- /app/src/mcp-kodi'
+sh -c 'export MCP_KODI_PROFILE=admin; export KODI_AUTH="$KODI_USER:$KODI_PASSWORD"; exec mcp-proxy --pass-environment --host=0.0.0.0 --port 8081 --allowed-host kodi-mcp-admin.servarr.svc.cluster.local:8081 -- /app/src/mcp-kodi'
 ```
 
 The single quotes matter: `$KODI_USER` and `$KODI_PASSWORD` expand inside the
@@ -295,12 +303,15 @@ explicitly. `--pass-environment` is required so `MCP_KODI_PROFILE`, `KODI_HOST`,
 `KODI_AUTH` and `KODI_SCHEME` reach the mcp-kodi child process.
 
 **Network boundary and authentication.** `--allowed-host` only checks the HTTP
-`Host` header; it is not authentication. `mcp-proxy` adds no authentication of
-its own, so any client with network access to the bound port can invoke every
-tool of the active profile, including mutating and admin operations. Keep the
-port on a private network boundary (for example a cluster-internal Service not
-exposed outside the cluster, restricted with Kubernetes NetworkPolicy or an
-equivalent firewall). If the port must be reachable beyond that boundary, put an
+`Host` header; it is not authentication. The `mcp-proxy` commands shown above
+configure no authentication, so any client with network access to the bound port
+can invoke every tool of the active profile, including mutating and admin
+operations. `mcp-proxy` 0.15.4 can require a bearer token: pass
+`--auth-bearer-token <token>` or set `MCP_PROXY_AUTH_TOKEN` to the token in the
+container environment. Whether or not a bearer token is used, keep the port on a
+private network boundary (for example a cluster-internal Service not exposed
+outside the cluster, restricted with Kubernetes NetworkPolicy or an equivalent
+firewall). If the port must be reachable beyond that boundary, put an
 authenticating reverse proxy in front of it or require clients to authenticate
 there.
 
@@ -312,11 +323,14 @@ there.
 | `KODI_AUTH` | `user:password` | Kodi HTTP Basic credentials. |
 | `KODI_USER` | `kodi` | Deployment helper used by the example command to form `KODI_AUTH`; not read by the server. |
 | `KODI_PASSWORD` | `secret` | Deployment helper used by the example command to form `KODI_AUTH`; not read by the server. |
+| `KODI_CURL_OPTS` | `-k` | Curl-style options string; `-k` or `--insecure` sets `insecure` (accepts a self-signed cert). |
 
 The CI workflow (`.github/workflows/ci.yml`) builds the server and runs the unit
 tests and functional suite on pull requests, pushes to `main` and manual
-dispatch. The image workflow (`.github/workflows/image.yml`) is separate: it
-builds the Docker image on pull requests, pushes to `main` and manual dispatch,
+dispatch. The functional suite skips when no live Kodi is reachable, so CI does
+not exercise a live Kodi. The image workflow (`.github/workflows/image.yml`) is
+separate: it builds the Docker image on pull requests, pushes to `main` and
+manual dispatch,
 and publishes `registry.grego.pt/mcp-kodi:latest` only on a push to `main` when
 the repository variable `REGISTRY_PUSH` is `true`. Set the repository secrets
 `REGISTRY_USERNAME` and `REGISTRY_PASSWORD` for `registry.grego.pt`.
