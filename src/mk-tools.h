@@ -31,6 +31,13 @@ typedef enum
   MK_TOOLS_ERROR_INVALID_ARGS, /* arguments missing/ill-typed for the tool */
 } MkToolsError;
 
+typedef enum
+{
+  MK_TOOL_PROFILE_NONE,
+  MK_TOOL_PROFILE_LIGHT,
+  MK_TOOL_PROFILE_ADMIN,
+} MkToolProfile;
+
 typedef struct _MkTools MkTools;
 
 /* Borrows @config and @kodi (does not take ownership); both must outlive the
