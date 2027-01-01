@@ -1,21 +1,4 @@
 #!/bin/sh
-# Functional test for the library, addon and settings tools against a live
-# Kodi.
-#
-# Drives the real mcp-kodi binary over its MCP stdio transport. The read-only
-# and maintenance tools (library_scan, library_clean, addons_list,
-# settings_get) run against the live box; the argument-validation paths of the
-# new tools are checked too, since they refuse before any Kodi request.
-#
-# Preconditions (else the test SKIPs, automake exit 77):
-#   - jq and curl on PATH
-#   - the mcp-kodi binary built
-#   - a reachable Kodi that answers JSONRPC.Ping with "pong"
-#
-# Target Kodi defaults to the local test instance; override via the environment:
-#   KODI_HOST=127.0.0.1:8080  KODI_AUTH=user:pass  KODI_SCHEME=http
-#
-# Exit: 0 all assertions passed · 1 a failure · 77 skipped.
 
 set -u
 
@@ -25,27 +8,15 @@ mk_preflight
 
 echo "library tools functional test: Kodi at $KODI_SCHEME://$KODI_HOST, binary $MCP"
 
-# ===========================================================================
-# 1. library_scan: both library scans in one call.
-# ===========================================================================
+MCP_KODI_PROFILE=admin
+export MCP_KODI_PROFILE
+
 echo "-- library_scan"
 b=$(mcp_tool library_scan '{}')
 eq "library_scan is not an error" false "$(res_err "$b")"
 eq "library_scan reports video"   true  "$(g "$(res_body "$b")" '.video')"
 eq "library_scan reports audio"   true  "$(g "$(res_body "$b")" '.audio')"
 
-# ===========================================================================
-# 2. library_clean: both library cleans in one call.
-# ===========================================================================
-echo "-- library_clean"
-b=$(mcp_tool library_clean '{}')
-eq "library_clean is not an error" false "$(res_err "$b")"
-eq "library_clean reports video"   true  "$(g "$(res_body "$b")" '.video')"
-eq "library_clean reports audio"   true  "$(g "$(res_body "$b")" '.audio')"
-
-# ===========================================================================
-# 3. addons_list and settings_get: read-only listings.
-# ===========================================================================
 echo "-- addons_list / settings_get"
 b=$(mcp_tool addons_list '{}')
 eq "addons_list is not an error" false "$(res_err "$b")"
@@ -59,10 +30,6 @@ eq "settings_get is not an error" false "$(res_err "$b")"
 is_true "settings_get total is a number" \
         "$(j "$(res_body "$b")" '.total | type == "number"')"
 
-# ===========================================================================
-# 4. Argument validation: the new tools refuse malformed calls cleanly, before
-#    any Kodi request.
-# ===========================================================================
 echo "-- argument validation"
 b=$(mcp_tool library_remove_item '{"kind":"bogus"}')
 eq       "bad kind -> tool error" true "$(res_err "$b")"

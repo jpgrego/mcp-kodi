@@ -77,8 +77,7 @@ main (int argc, char **argv)
               PACKAGE_NAME, mk_build_id (),
               mk_config_instance_count (cfg),
               default_name ? default_name : "(none yet)",
-              mk_config_get_profile (cfg) == MK_PROFILE_ADMIN ? "admin"
-                                                              : "light");
+              mk_profile_name (mk_config_get_profile (cfg)));
 
   g_autoptr (MkKodi) kodi = mk_kodi_new (cfg);
   g_autoptr (MkTools) tools = mk_tools_new (cfg, kodi);

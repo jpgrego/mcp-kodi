@@ -108,8 +108,8 @@ guint        mk_config_instance_count (MkConfig *self);
  * g_list_free(). */
 GList       *mk_config_instance_names (MkConfig *self);
 
+const char  *mk_profile_name       (MkProfile profile);
 MkProfile    mk_config_get_profile (MkConfig *self);
-void         mk_config_set_profile (MkConfig *self, MkProfile profile);
 
 G_END_DECLS
 

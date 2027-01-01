@@ -1,20 +1,4 @@
 #!/bin/sh
-# Functional test for the rpc escape hatch under the tool profiles.
-#
-# The rpc hatch is offered by no tool profile: it is absent from tools/list
-# under both "light" and "admin", and a call under either profile is a clean
-# tool error naming the profile, refused before any Kodi request. The
-# per-instance allow_rpc flag still exists in the config and is still reported
-# read-only by the instances tool, so this test also checks that discoverability
-# under a hand-edited config.
-#
-# No live Kodi is needed: the profile gate refuses before any Kodi request.
-#
-# Preconditions (else the test SKIPs, automake exit 77):
-#   - jq on PATH
-#   - the mcp-kodi binary built
-#
-# Exit: 0 all assertions passed · 1 a failure · 77 skipped.
 
 set -u
 
@@ -23,7 +7,6 @@ set -u
 command -v jq >/dev/null 2>&1 || skip "jq not found"
 MCP=$(find_binary) || skip "mcp-kodi binary not built"
 
-# ---- a private config with one hand-edited allow_rpc instance -------------
 WORK=$(mktemp -d) || skip "cannot mktemp"
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/cfg/mcp-kodi"
@@ -32,7 +15,7 @@ cat > "$WORK/cfg/mcp-kodi/config.json" <<'EOF'
   "local":{"host":"127.0.0.1:8080","auth":"k:k","scheme":"http","allow_rpc":true}}}
 EOF
 
-list_tools () { # profile -> space-separated tool names
+list_tools () {
   printf '%s\n%s\n' \
     '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}' \
     '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
@@ -41,7 +24,7 @@ list_tools () { # profile -> space-separated tool names
     | jq -r 'select(.id==2) | .result.tools[].name' | tr '\n' ' '
 }
 
-call_tool () { # profile name arguments-json -> tool result object
+call_tool () {
   printf '%s\n%s\n' \
     '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}' \
     "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"$2\",\"arguments\":$3}}" \
@@ -56,18 +39,12 @@ has () {
 
 echo "rpc functional test: binary $MCP"
 
-# ===========================================================================
-# 1. The hatch is listed by no profile.
-# ===========================================================================
 echo "-- tools/list"
 light=$(list_tools light)
 admin=$(list_tools admin)
 if has rpc "$light"; then no "light lists rpc"; else ok "light omits rpc"; fi
 if has rpc "$admin"; then no "admin lists rpc"; else ok "admin omits rpc"; fi
 
-# ===========================================================================
-# 2. A call under either profile is a clean tool error naming the profile.
-# ===========================================================================
 echo "-- call gating"
 b=$(call_tool light rpc '{"method":"JSONRPC.Ping"}')
 eq       "rpc under light is an error" true "$(res_err "$b")"
@@ -79,10 +56,6 @@ eq       "rpc under admin is an error" true "$(res_err "$b")"
 contains "admin rpc gate says not available" "not available" "$(g "$(res_body "$b")" '.error')"
 contains "admin rpc gate names the profile"  "admin" "$(g "$(res_body "$b")" '.error')"
 
-# ===========================================================================
-# 3. The per-instance allow_rpc flag survives as config surface: instances get
-#    still reports it read-only, and the instances tool cannot flip it.
-# ===========================================================================
 echo "-- allow_rpc discoverability"
 b=$(call_tool admin instances '{"action":"get"}')
 eq "instances get under admin works" false "$(res_err "$b")"

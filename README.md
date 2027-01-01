@@ -21,14 +21,11 @@ evening's lineup, pick up where you left off last night, adapt on the fly, and
 surface things you'd never have found yourself. We're aiming for something
 genuinely new — a mind-blowingly different way to live with your media player.
 
-> **Status — early, but already remarkable (v0.2.0dev).** A growing set of
+> **Status: early, but still remarkable (v0.2.0dev).** A growing set of
 > dedicated, purpose-built tools covers transport, volume, search, queue
-> management, and playback history. What makes the build capable *beyond* that
-> list is the **`rpc` escape hatch** (see below): an opt-in passthrough to *any*
-> Kodi JSON-RPC method. Between the first-class tools and that escape hatch, an
-> assistant can already drive nearly everything Kodi exposes — remarkable enough
-> that we decided to publish early rather than wait for the full vision to land.
-> Expect frequent releases.
+> management, playback history, library maintenance, Jellyfin libraries, addons,
+> settings and power. The tool surface is split into a `light` profile and an
+> `admin` profile (see Tool profiles below). Expect frequent releases.
 
 ---
 
@@ -71,13 +68,30 @@ boxes when `instance` is omitted).
 | `getplaylist`   | Read a queue without changing it — the active player's playlist, or a named one (`audio`/`video`/`picture`), plus the now-playing position. Read-only; an empty queue is an empty list. |
 | `dropplaylists` | Empty **all** queues (audio, video, picture) in one call. The current item keeps playing — only the items queued behind it are removed. Not undoable; inspect with `getplaylist` first if the content matters. |
 
-**Bookkeeping & escape hatch**
+**Library, Jellyfin, addons & maintenance**
+
+| Tool | What it does |
+|------|--------------|
+| `library_scan` | Scan the video and audio libraries for new items (`light`). |
+| `jellyfin_library_sync` | Sync one Jellyfin library into Kodi by its 32-hex library id (`light`). |
+| `jellyfin_refresh_boxsets` | Refresh the boxsets of one Jellyfin library (`light`). |
+| `jellyfin_library_repair` | Repair one Jellyfin library by removing and re-adding it (`admin`). |
+| `jellyfin_library_remove` | Remove one Jellyfin library from Kodi (`admin`). |
+| `library_clean` | Remove library items whose files no longer exist (`admin`). |
+| `library_remove_item` | Remove one movie, episode, tvshow or musicvideo by Kodi id (`admin`). |
+| `addons_list` | List installed addons or return the details of one addon (`admin`). |
+| `addon_set_enabled` | Enable or disable one addon (`admin`). |
+| `addon_execute` | Execute one addon with an optional params string (`admin`). |
+| `settings_get` | Read one setting by id or list all settings (`admin`). |
+| `settings_set` | Change one setting's value (`admin`). |
+| `system_power` | Reboot, shutdown, suspend, hibernate or quit Kodi (`admin`). |
+
+**Bookkeeping**
 
 | Tool        | What it does |
 |-------------|--------------|
 | `history`   | List recently played items from the **local** playback log, written as a side effect of every playback-affecting call. Optional ISO-8601 `since`/`until` window plus app-side filters — `media`, `kind`, `artist`, free-text `match`, exact `id` — all AND-combined, with `limit`/`offset`/`order` paging and a `count`-only mode. Reads only the local log — no Kodi call, so it works even when no box is reachable. Omitted `instance` returns **all** boxes. |
-| `instances` | Read or modify the server's own instance config (`get`/`set`/`remove`). Makes no Kodi call; never returns stored passwords. Also reports the server's build ID (`build`), the same one shown in `serverInfo.version` and the session instructions, so an assistant can spot a stale binary. |
-| `rpc`       | **Escape hatch** — send a raw JSON-RPC method to Kodi and return its reply unchanged. Off by default; opt-in per instance (see below). |
+| `instances` | Read or modify the server's own instance config (`get`/`set`/`remove`). Makes no Kodi call; never returns stored passwords. Also reports the server's build ID (`build`), the same one shown in `serverInfo.version` and the session instructions, so an assistant can spot a stale binary. Available in the `admin` profile. |
 
 Most action tools return a small player-state snapshot — `{ "state":
 "playing"|"paused"|"stopped", "type", "time", "totaltime", "progress",
@@ -93,31 +107,37 @@ also adds the `min`/`max` bounds). The read tools (`searchmedia`,
 `contributors`, `getplaylist`, `history`) return their own paged result
 envelopes.
 
-Every tool except `rpc` declares these shapes as an MCP `outputSchema`
+Every offered tool declares these shapes as an MCP `outputSchema`
 (spec revision 2025-06-18) and mirrors each successful result as
 `structuredContent` alongside the JSON text block, so schema-aware clients
 can validate and consume results without parsing. Each description also
-states the result shape inline — the channel every client shows the model.
-`rpc` declares none: it returns Kodi's raw reply verbatim, which has no
-fixed shape.
+states the result shape inline, which is the channel every client shows the
+model.
 
-### The `rpc` escape hatch
+## Tool profiles
 
-`rpc` POSTs any JSON-RPC method you name to the target box and hands back Kodi's
-raw `result`, unshaped:
+`MCP_KODI_PROFILE` selects the tool surface at startup. The value is `light`
+(default) or `admin`; any other value fails startup with an error naming the
+variable. A tool outside the active profile is omitted from `tools/list`, and a
+call to it returns a clean tool error naming the profile before any Kodi
+request.
 
-```jsonc
-// e.g. raise the GUI volume, activate a window, send an input action…
-rpc { "instance": "hall", "method": "GUI.ActivateWindow", "params": { "window": "home" } }
-```
+`light` (23 tools): `play`, `pause`, `stop`, `skipnext`, `skipprevious`,
+`mute`, `unmute`, `volume`, `nowplaying`, `notify`, `searchmedia`,
+`contributors`, `audio_and_subtitle_info`, `set_audio_and_subtitle`,
+`playfile`, `queue`, `getplaylist`, `dropplaylists`,
+`playfile_with_audio_and_subtitle`, `history`, `library_scan`,
+`jellyfin_library_sync`, `jellyfin_refresh_boxsets`.
 
-This is powerful and unconstrained, so it is **disabled by default** and gated
-**per instance**. A box permits `rpc` only when its config object carries
-`"allow_rpc": true`. That flag is granted **only by hand-editing `config.json`** —
-it is intentionally *not* one of the fields the `instances` tool can write, so
-the assistant can never enable its own escape hatch. Opting a box in is an
-explicit, out-of-band human decision; calling `rpc` on a box that hasn't opted in
-returns a clean error and makes no Kodi request.
+`admin` (34 tools): all 23 `light` tools plus `instances`, `library_clean`,
+`library_remove_item`, `jellyfin_library_repair`, `jellyfin_library_remove`,
+`addons_list`, `addon_set_enabled`, `addon_execute`, `settings_get`,
+`settings_set`, `system_power`.
+
+The library, Jellyfin, addon, settings and power tools in the table above are
+new in this fork. The `rpc` escape hatch is offered by no profile: it is absent
+from `tools/list` under both profiles and a call to it is refused with a profile
+error.
 
 See the full Kodi method surface in
 [docs/kodi-jsonrpc-catalog.md](docs/kodi-jsonrpc-catalog.md).
@@ -154,17 +174,14 @@ the MCP server is loaded, just tell the assistant about your Kodi — its addres
 and login — and it registers the instance for you through the `instances` tool
 (`set`), writing the entry into the config file.
 
-You can also **do it by hand**, by editing `config.json` directly. Two things
-are deliberately *off-limits* to the AI, so hand-editing is the only way to set
-them:
+You can also **do it by hand**, by editing `config.json` directly. The password
+is deliberately *off-limits* to the AI, so hand-editing is the only way to set
+it:
 
-- **The password.** `auth` is write-only — the `instances` tool never returns a
+- **The password.** `auth` is write-only; the `instances` tool never returns a
   stored password, so the assistant can register a box but can never read back
   the credentials. If you'd rather the AI never see the password at all, type it
   into the file yourself.
-- **The escape hatch.** `allow_rpc` is **not** a field the `instances` tool can
-  write, so the assistant can never grant itself the unrestricted `rpc`
-  passthrough. Enabling it is always an explicit, out-of-band human edit.
 
 ### The config file
 
@@ -176,7 +193,7 @@ map of named Kodi instances and names one `default`:
   "version": 2,
   "default": "hall",
   "instances": {
-    "hall":    { "name": "Living Room TV", "host": "hall.example.local:8443", "auth": "kodi:<password>", "scheme": "https", "insecure": true, "allow_rpc": true },
+    "hall":    { "name": "Living Room TV", "host": "hall.example.local:8443", "auth": "kodi:<password>", "scheme": "https", "insecure": true },
     "bedroom": { "name": "Bedroom",        "host": "bedroom.example.local:8443", "auth": "kodi:<password>", "scheme": "https", "insecure": true }
   }
 }
@@ -191,21 +208,21 @@ map of named Kodi instances and names one `default`:
 | `auth`      | HTTP Basic credentials as `user:pass`. Write-only — never returned by `instances get`. |
 | `scheme`    | `http` or `https` (default `https`). |
 | `insecure`  | `true` accepts a self-signed cert — the JSON equivalent of `curl -k`. |
-| `allow_rpc` | `true` opts this box into the `rpc` escape hatch. Hand-edit only. |
 
 The file is created `0600` in a `0700` directory (it holds passwords) and is
 written back atomically when the `instances` tool changes it.
 
 **No config file?** A single box can be defined entirely from the environment,
 applied to an implicit `default` instance: `KODI_HOST`, `KODI_AUTH`,
-`KODI_SCHEME`, and `-k` in `KODI_CURL_OPTS` (→ `insecure`). With neither a file
-nor env, the server exits with a clear error telling you to configure.
+`KODI_SCHEME`, and `-k` in `KODI_CURL_OPTS` (→ `insecure`). `MCP_KODI_PROFILE`
+selects the tool profile (`light` or `admin`; see Tool profiles). With neither a
+file nor env, the server exits with a clear error telling you to configure.
 
 A legacy `version: 1` flat file (single top-level `host`/`auth`/…) is read as one
 instance named `default` and rewritten in the `version: 2` shape on the next save.
 
 > **Note:** config is read **once at startup**. After hand-editing `config.json`
-> (e.g. to set `allow_rpc`), restart the server so it re-reads the file.
+> (for example to change `auth`), restart the server so it re-reads the file.
 
 ---
 
@@ -238,6 +255,37 @@ living room?"* (`nowplaying`), *"find Pink Floyd's Animals and play it"* (`searc
 
 ---
 
+## Container image
+
+The `Dockerfile` builds a runtime image with `/app/src/mcp-kodi` and the Python
+`mcp-proxy` package (`mcp-proxy==0.15.4`), which exposes the stdio server over
+Streamable HTTP at `/mcp`. The C server stays stdio-only. The image runs as
+uid 1000 with `/bin/sh`.
+
+The deployment runs the image with this command (admin uses port 8081 and its
+own `--allowed-host`):
+
+```sh
+sh -c "export KODI_AUTH=$KODI_USER:$KODI_PASSWORD; exec mcp-proxy --pass-environment --host=0.0.0.0 --port 8080 --allowed-host kodi-mcp-light.servarr.svc.cluster.local:8080 -- /app/src/mcp-kodi"
+```
+
+`--pass-environment` is required so `MCP_KODI_PROFILE`, `KODI_HOST`,
+`KODI_AUTH` and `KODI_SCHEME` reach the mcp-kodi child process.
+
+| Variable | Example | Meaning |
+|----------|---------|---------|
+| `MCP_KODI_PROFILE` | `light` or `admin` | Tool profile (default `light`). |
+| `KODI_HOST` | `10.237.100.82:8080` | Kodi JSON-RPC host and port. |
+| `KODI_SCHEME` | `http` | URL scheme for Kodi. |
+| `KODI_AUTH` | `user:password` | Kodi HTTP Basic credentials. |
+
+The CI workflow builds the image on pull requests and on `main`. Pushing
+`registry.grego.pt/mcp-kodi:latest` is gated on the repository variable
+`REGISTRY_PUSH` set to `true`. Set the repository secrets `REGISTRY_USERNAME`
+and `REGISTRY_PASSWORD` for `registry.grego.pt`.
+
+---
+
 ## Security notes
 
 - `config.json` stores Kodi passwords in plaintext, mode `0600`. Protect it like
@@ -246,10 +294,10 @@ living room?"* (`nowplaying`), *"find Pink Floyd's Animals and play it"* (`searc
   right choice behind Caddy's `tls internal` self-signed cert, but means the
   connection is encrypted, not authenticated against a CA — keep the proxy on a
   trusted network.
-- The `rpc` escape hatch can invoke **any** JSON-RPC method (including
-  destructive ones like `System.Shutdown`). It stays off until you deliberately
-  set `allow_rpc: true` for a specific box. Enable it only where you trust the
-  assistant to operate unconstrained.
+- The `admin` profile includes destructive tools: `library_clean`,
+  `library_remove_item`, `jellyfin_library_remove`, `settings_set` and
+  `system_power`. Run the `light` profile for everyday control and grant the
+  `admin` profile only where those operations are intended.
 
 ---
 

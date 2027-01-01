@@ -9,7 +9,7 @@ name: CI
 
 on:
   push:
-    branches: [main, jpgrego/item-435]
+    branches: [main]
   pull_request:
   workflow_dispatch:
 

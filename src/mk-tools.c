@@ -6350,7 +6350,7 @@ out_schema_addon_execute (MkTools *self)
   g_autoptr (JsonBuilder) b = json_builder_new ();
   schema_begin (b);
   prop_typed (b, "addonid", "string", "The addon that was executed.");
-  prop_typed (b, "result", "object", "Kodi's raw reply to the execution.");
+  prop_typed (b, "result", "string", "Kodi's reply to the execution.");
   static const char *const required[] = { "addonid", "result", NULL };
   schema_end (b, required);
   return json_builder_get_root (b);
@@ -6562,6 +6562,21 @@ handler_library_remove_item (MkTools     *self,
   return json_builder_get_root (out);
 }
 
+static const char *const addon_properties[] = {
+  "name", "enabled", "version", "description", "author", "summary",
+  "broken", "path", NULL
+};
+
+static void
+addon_properties_array (JsonBuilder *b, const char *name)
+{
+  json_builder_set_member_name (b, name);
+  json_builder_begin_array (b);
+  for (gsize i = 0; addon_properties[i] != NULL; i++)
+    json_builder_add_string_value (b, addon_properties[i]);
+  json_builder_end_array (b);
+}
+
 static void
 addons_row (JsonBuilder *b, JsonObject *src)
 {
@@ -6597,6 +6612,7 @@ handler_addons_list (MkTools     *self,
       json_builder_begin_object (pb);
       json_builder_set_member_name (pb, "addonid");
       json_builder_add_string_value (pb, addonid);
+      addon_properties_array (pb, "properties");
       json_builder_end_object (pb);
       g_autoptr (JsonNode) params = json_builder_get_root (pb);
       g_autoptr (JsonNode) det =
@@ -6604,13 +6620,45 @@ handler_addons_list (MkTools     *self,
                       error);
       if (det == NULL)
         return NULL;
-      addons_row (b, json_node_get_object (det));
+      if (!JSON_NODE_HOLDS_OBJECT (det))
+        {
+          g_set_error (error, MK_TOOLS_ERROR, MK_TOOLS_ERROR_KODI_FAILED,
+                       "addons_list: Kodi returned no addon details for \"%s\"",
+                       addonid);
+          return NULL;
+        }
+      JsonNode *anode =
+        json_object_get_member (json_node_get_object (det), "addon");
+      if (anode == NULL || !JSON_NODE_HOLDS_OBJECT (anode))
+        {
+          g_set_error (error, MK_TOOLS_ERROR, MK_TOOLS_ERROR_KODI_FAILED,
+                       "addons_list: Kodi returned no addon details for \"%s\"",
+                       addonid);
+          return NULL;
+        }
+      addons_row (b, json_node_get_object (anode));
       n = 1;
     }
   else
     {
+      gboolean have_enabled =
+        args != NULL && json_object_has_member (args, "enabled")
+        && !JSON_NODE_HOLDS_NULL (json_object_get_member (args, "enabled"));
+      gboolean want =
+        have_enabled
+        && json_object_get_boolean_member (args, "enabled");
+      g_autoptr (JsonBuilder) pb = json_builder_new ();
+      json_builder_begin_object (pb);
+      addon_properties_array (pb, "properties");
+      if (have_enabled)
+        {
+          json_builder_set_member_name (pb, "enabled");
+          json_builder_add_boolean_value (pb, want);
+        }
+      json_builder_end_object (pb);
+      g_autoptr (JsonNode) params = json_builder_get_root (pb);
       g_autoptr (JsonNode) all =
-        mk_kodi_call (self->kodi, instance, "Addons.GetAddons", NULL, error);
+        mk_kodi_call (self->kodi, instance, "Addons.GetAddons", params, error);
       if (all == NULL)
         return NULL;
       JsonNode *anode =
@@ -6618,9 +6666,6 @@ handler_addons_list (MkTools     *self,
       if (anode != NULL && JSON_NODE_HOLDS_ARRAY (anode))
         {
           JsonArray *arr = json_node_get_array (anode);
-          gboolean have_enabled =
-            args != NULL && json_object_has_member (args, "enabled");
-          gboolean want = arg_bool (args, "enabled");
           for (guint i = 0; i < json_array_get_length (arr); i++)
             {
               JsonObject *e = json_array_get_object_element (arr, i);
@@ -6658,13 +6703,15 @@ handler_addon_set_enabled (MkTools     *self,
                    "addon_set_enabled: \"addonid\" is required");
       return NULL;
     }
-  if (args == NULL || !json_object_has_member (args, "enabled"))
+  JsonNode *enabled_node =
+    args != NULL ? json_object_get_member (args, "enabled") : NULL;
+  if (enabled_node == NULL || JSON_NODE_HOLDS_NULL (enabled_node))
     {
       g_set_error (error, MK_TOOLS_ERROR, MK_TOOLS_ERROR_INVALID_ARGS,
                    "addon_set_enabled: \"enabled\" is required");
       return NULL;
     }
-  gboolean enabled = json_object_get_boolean_member (args, "enabled");
+  gboolean enabled = json_node_get_boolean (enabled_node);
   g_autoptr (JsonBuilder) b = json_builder_new ();
   json_builder_begin_object (b);
   json_builder_set_member_name (b, "addonid");
@@ -6751,7 +6798,6 @@ handler_settings_get (MkTools     *self,
   const char *id = arg_str (args, "id", NULL);
   gboolean single = id != NULL && id[0] != '\0';
 
-  g_autoptr (JsonNode) res = NULL;
   if (single)
     {
       g_autoptr (JsonBuilder) pb = json_builder_new ();
@@ -6760,12 +6806,36 @@ handler_settings_get (MkTools     *self,
       json_builder_add_string_value (pb, id);
       json_builder_end_object (pb);
       g_autoptr (JsonNode) params = json_builder_get_root (pb);
-      res = mk_kodi_call (self->kodi, instance, "Settings.GetSettingValue",
-                          params, error);
+      g_autoptr (JsonNode) res =
+        mk_kodi_call (self->kodi, instance, "Settings.GetSettingValue",
+                      params, error);
+      if (res == NULL)
+        return NULL;
+      JsonNode *vnode = NULL;
+      if (JSON_NODE_HOLDS_OBJECT (res))
+        vnode = json_object_get_member (json_node_get_object (res), "value");
+      g_autoptr (JsonBuilder) b = json_builder_new ();
+      json_builder_begin_object (b);
+      json_builder_set_member_name (b, "settings");
+      json_builder_begin_array (b);
+      json_builder_begin_object (b);
+      json_builder_set_member_name (b, "id");
+      json_builder_add_string_value (b, id);
+      json_builder_set_member_name (b, "value");
+      if (vnode != NULL)
+        json_builder_add_value (b, json_node_copy (vnode));
+      else
+        json_builder_add_null_value (b);
+      json_builder_end_object (b);
+      json_builder_end_array (b);
+      json_builder_set_member_name (b, "total");
+      json_builder_add_int_value (b, 1);
+      json_builder_end_object (b);
+      return json_builder_get_root (b);
     }
-  else
-    res = mk_kodi_call (self->kodi, instance, "Settings.GetSettings", NULL,
-                        error);
+
+  g_autoptr (JsonNode) res =
+    mk_kodi_call (self->kodi, instance, "Settings.GetSettings", NULL, error);
   if (res == NULL)
     return NULL;
 
@@ -6784,8 +6854,6 @@ handler_settings_get (MkTools     *self,
           JsonObject *e = json_array_get_object_element (arr, i);
           if (e == NULL)
             continue;
-          if (single && i > 0)
-            break;
           settings_row (b, e);
           n++;
         }
@@ -6812,13 +6880,14 @@ handler_settings_set (MkTools     *self,
                    "settings_set: \"id\" is required");
       return NULL;
     }
-  if (args == NULL || !json_object_has_member (args, "value"))
+  JsonNode *value =
+    args != NULL ? json_object_get_member (args, "value") : NULL;
+  if (value == NULL || JSON_NODE_HOLDS_NULL (value))
     {
       g_set_error (error, MK_TOOLS_ERROR, MK_TOOLS_ERROR_INVALID_ARGS,
                    "settings_set: \"value\" is required");
       return NULL;
     }
-  JsonNode *value = json_object_get_member (args, "value");
   g_autoptr (JsonBuilder) b = json_builder_new ();
   json_builder_begin_object (b);
   json_builder_set_member_name (b, "setting");
@@ -6832,6 +6901,14 @@ handler_settings_set (MkTools     *self,
                   error);
   if (r == NULL)
     return NULL;
+  if (JSON_NODE_HOLDS_VALUE (r)
+      && json_node_get_value_type (r) == G_TYPE_BOOLEAN
+      && !json_node_get_boolean (r))
+    {
+      g_set_error (error, MK_TOOLS_ERROR, MK_TOOLS_ERROR_KODI_FAILED,
+                   "settings_set: Kodi refused to set \"%s\"", id);
+      return NULL;
+    }
   g_autoptr (JsonBuilder) out = json_builder_new ();
   json_builder_begin_object (out);
   json_builder_set_member_name (out, "id");
@@ -7722,11 +7799,6 @@ find_tool (const char *name)
   return NULL;
 }
 
-static const char *
-profile_name (MkProfile profile)
-{
-  return profile == MK_PROFILE_ADMIN ? "admin" : "light";
-}
 
 static gboolean
 tool_offered (const MkToolDef *def, MkProfile profile)
@@ -8243,7 +8315,7 @@ mk_tools_call (MkTools     *self,
     {
       g_autofree char *msg = g_strdup_printf (
         "tool \"%s\" is not available in the \"%s\" profile", name,
-        profile_name (self->profile));
+        mk_profile_name (self->profile));
       g_autofree char *text = error_text (msg, NULL, NULL);
       return make_result (text, NULL, TRUE);
     }

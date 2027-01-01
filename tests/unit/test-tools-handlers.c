@@ -19,6 +19,8 @@
 #define MK_TEST_IMPL
 #include "mk-test.h"
 
+#include <glib/gstdio.h>
+
 #include "mk-config.h"
 #include "mk-kodi.h"
 #include "mk-tools.h"
@@ -67,14 +69,26 @@ free_tools (MkTools *tools, MkConfig *cfg, MkKodi *kodi)
   mk_config_free (cfg);
 }
 
+static MkConfig *
+config_for_profile (MkProfile profile)
+{
+  g_autofree char *dir = g_dir_make_tmp ("mk-config-profile-XXXXXX", NULL);
+  g_autofree char *path = g_build_filename (dir, "config.json", NULL);
+  g_setenv (MK_CONFIG_PROFILE_ENV, mk_profile_name (profile), TRUE);
+  g_autoptr (GError) err = NULL;
+  MkConfig *cfg = mk_config_load (path, &err);
+  g_unsetenv (MK_CONFIG_PROFILE_ENV);
+  g_rmdir (dir);
+  return cfg;
+}
+
 static MkTools *
 make_tools_admin (MkConfig **out_cfg, MkKodi **out_kodi)
 {
   stub_kodi_reset ();
   stub_history_reset ();
 
-  MkConfig *cfg = mk_config_new ();
-  mk_config_set_profile (cfg, MK_PROFILE_ADMIN);
+  MkConfig *cfg = config_for_profile (MK_PROFILE_ADMIN);
   mk_config_set_instance (cfg, "default",
                           mk_instance_new ("Test Box", "127.0.0.1:8080",
                                            NULL, "http", FALSE, FALSE));
@@ -3599,12 +3613,13 @@ case_addons_list (void)
   stub_kodi_set_response (
     "Addons.GetAddons",
     "{ \"addons\": ["
-    "    { \"name\": "
+    "    { \"addonid\": \"plugin.video.jellyfin\", \"name\": "
     "\"Jellyfin\", \"enabled\": true, \"version\": \"2.0.10\" },"
-    "    { \"name\": "
+    "    { \"addonid\": \"plugin.video.old\", \"name\": "
     "\"Old One\", \"enabled\": false, \"version\": \"1.0\" },"
-    "    { \"name\": "
-    "\"Another\", \"enabled\": true, \"version\": \"3.0\" } ] }");
+    "    { \"addonid\": \"plugin.video.another\", \"name\": "
+    "\"Another\", \"enabled\": true, \"version\": \"3.0\" } ],"
+    "  \"limits\": { \"start\": 0, \"end\": 3, \"total\": 3 } }");
 
   gboolean is_error = TRUE;
   g_autoptr (JsonNode) p = call_payload (tools, "addons_list", "{}", &is_error);
@@ -3617,6 +3632,10 @@ case_addons_list (void)
         json_array_get_length (json_object_get_array_member (o, "addons")),
         3);
     }
+  MK_CHECK (params_any_carry (
+    "Addons.GetAddons",
+    "\"properties\":[\"name\",\"enabled\",\"version\",\"description\","
+    "\"author\",\"summary\",\"broken\",\"path\"]"));
 
   is_error = TRUE;
   g_autoptr (JsonNode) p2 =
@@ -3627,12 +3646,14 @@ case_addons_list (void)
       JsonObject *o = json_node_get_object (p2);
       MK_CHECK_INT_EQ (json_object_get_int_member (o, "total"), 2);
     }
+  MK_CHECK (params_any_carry ("Addons.GetAddons", "\"enabled\":true"));
 
   stub_kodi_set_response (
     "Addons.GetAddonDetails",
-    "{ \"addonid\": \"plugin.video.jellyfin\", \"name\": \"Jellyfin\","
-    "  \"enabled\": true, \"version\": \"2.0.10\","
-    "  \"description\": \"Jellyfin addon\" }");
+    "{ \"addon\": { \"addonid\": \"plugin.video.jellyfin\","
+    "  \"name\": \"Jellyfin\", \"enabled\": true,"
+    "  \"version\": \"2.0.10\", \"description\": \"Jellyfin addon\" },"
+    "  \"limits\": { \"start\": 0, \"end\": 1, \"total\": 1 } }");
   is_error = TRUE;
   g_autoptr (JsonNode) p3 =
     call_payload (tools, "addons_list",
@@ -3656,6 +3677,10 @@ case_addons_list (void)
         }
     }
   MK_CHECK (called ("Addons.GetAddonDetails"));
+  MK_CHECK (params_carry (
+    "Addons.GetAddonDetails",
+    "\"properties\":[\"name\",\"enabled\",\"version\",\"description\","
+    "\"author\",\"summary\",\"broken\",\"path\"]"));
 
   free_tools (tools, cfg, kodi);
 }
@@ -3699,7 +3724,7 @@ case_addon_execute (void)
   MkKodi *kodi;
   MkTools *tools = make_tools_admin (&cfg, &kodi);
 
-  stub_kodi_set_response ("Addons.ExecuteAddon", "{ \"ok\": true }");
+  stub_kodi_set_response ("Addons.ExecuteAddon", "\"OK\"");
 
   gboolean is_error = TRUE;
   g_autoptr (JsonNode) p =
@@ -3712,10 +3737,7 @@ case_addon_execute (void)
       JsonObject *o = json_node_get_object (p);
       MK_CHECK_STR_EQ (json_object_get_string_member (o, "addonid"),
                        "plugin.video.jellyfin");
-      JsonObject *r = json_object_get_object_member (o, "result");
-      MK_CHECK (r != NULL);
-      if (r != NULL)
-        MK_CHECK (json_object_get_boolean_member (r, "ok"));
+      MK_CHECK_STR_EQ (json_object_get_string_member (o, "result"), "OK");
     }
   MK_CHECK (called ("Addons.ExecuteAddon"));
   MK_CHECK (params_carry ("Addons.ExecuteAddon", "mode=synclib"));
@@ -3735,9 +3757,7 @@ case_settings_get (void)
     "{ \"settings\": ["
     "    { \"id\": \"a\", \"value\": true, \"label\": \"A\" },"
     "    { \"id\": \"b\", \"value\": 3 } ] }");
-  stub_kodi_set_response (
-    "Settings.GetSettingValue",
-    "{ \"settings\": [ { \"id\": \"a\", \"value\": true } ] }");
+  stub_kodi_set_response ("Settings.GetSettingValue", "{ \"value\": true }");
 
   gboolean is_error = TRUE;
   g_autoptr (JsonNode) p = call_payload (tools, "settings_get", "{}", &is_error);
@@ -3763,7 +3783,10 @@ case_settings_get (void)
                                        0);
       MK_CHECK (row != NULL);
       if (row != NULL)
-        MK_CHECK_STR_EQ (json_object_get_string_member (row, "id"), "a");
+        {
+          MK_CHECK_STR_EQ (json_object_get_string_member (row, "id"), "a");
+          MK_CHECK (json_object_get_boolean_member (row, "value"));
+        }
     }
   MK_CHECK (called ("Settings.GetSettingValue"));
   MK_CHECK (params_carry ("Settings.GetSettingValue", "\"setting\":\"a\""));
@@ -3777,6 +3800,8 @@ case_settings_set (void)
   MkConfig *cfg;
   MkKodi *kodi;
   MkTools *tools = make_tools_admin (&cfg, &kodi);
+
+  stub_kodi_set_response ("Settings.SetSettingValue", "true");
 
   gboolean is_error = TRUE;
   g_autoptr (JsonNode) p =
@@ -3792,6 +3817,13 @@ case_settings_set (void)
   MK_CHECK (called ("Settings.SetSettingValue"));
   MK_CHECK (params_carry ("Settings.SetSettingValue", "\"setting\":\"a\""));
   MK_CHECK (params_carry ("Settings.SetSettingValue", "\"value\":false"));
+
+  stub_kodi_set_response ("Settings.SetSettingValue", "false");
+  is_error = FALSE;
+  g_autoptr (JsonNode) p_refused =
+    call_payload (tools, "settings_set",
+                  "{ \"id\": \"a\", \"value\": true }", &is_error);
+  MK_CHECK (is_error);
 
   is_error = FALSE;
   g_autoptr (JsonNode) p2 =
