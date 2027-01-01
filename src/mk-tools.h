@@ -29,6 +29,7 @@ typedef enum
 {
   MK_TOOLS_ERROR_UNKNOWN_TOOL, /* no tool of that name in the table */
   MK_TOOLS_ERROR_INVALID_ARGS, /* arguments missing/ill-typed for the tool */
+  MK_TOOLS_ERROR_KODI_FAILED,
 } MkToolsError;
 
 typedef enum

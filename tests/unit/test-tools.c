@@ -20,6 +20,8 @@
 #define MK_TEST_IMPL
 #include "mk-test.h"
 
+#include <glib/gstdio.h>
+
 #include "mk-config.h"
 #include "mk-kodi.h"
 #include "mk-tools.h"
@@ -404,14 +406,26 @@ case_snapshot_progress_and_item (void)
   mk_config_free (cfg);
 }
 
+static MkConfig *
+config_for_profile (MkProfile profile)
+{
+  g_autofree char *dir = g_dir_make_tmp ("mk-config-profile-XXXXXX", NULL);
+  g_autofree char *path = g_build_filename (dir, "config.json", NULL);
+  g_setenv (MK_CONFIG_PROFILE_ENV, mk_profile_name (profile), TRUE);
+  g_autoptr (GError) err = NULL;
+  MkConfig *cfg = mk_config_load (path, &err);
+  g_unsetenv (MK_CONFIG_PROFILE_ENV);
+  g_rmdir (dir);
+  return cfg;
+}
+
 static MkTools *
 make_tools_profile (MkProfile profile, MkConfig **out_cfg, MkKodi **out_kodi)
 {
   stub_kodi_reset ();
   stub_history_reset ();
 
-  MkConfig *cfg = mk_config_new ();
-  mk_config_set_profile (cfg, profile);
+  MkConfig *cfg = config_for_profile (profile);
   mk_config_set_instance (cfg, "default",
                           mk_instance_new ("Test Box", "127.0.0.1:8080",
                                            NULL, "http", FALSE, FALSE));
@@ -491,7 +505,6 @@ case_profile_admin_tools (void)
   for (gsize i = 0; admin_only[i] != NULL; i++)
     MK_CHECK (list_has (list, admin_only[i]));
 
-  /* light tools remain available under admin. */
   MK_CHECK (list_has (list, "play"));
   MK_CHECK (list_has (list, "library_scan"));
 

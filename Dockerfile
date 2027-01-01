@@ -34,9 +34,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libglib2.0-0 \
         libjson-glib-1.0-0 \
         libsoup-3.0-0 \
-    && rm -rf /var/lib/apt/lists/*
+        python3 \
+        python3-pip \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip3 install --no-cache-dir --break-system-packages mcp-proxy==0.15.4 \
+    && groupadd --gid 1000 mcp \
+    && useradd --uid 1000 --gid 1000 --create-home --shell /bin/sh mcp
 
 WORKDIR /app
 COPY --from=build /app/src/mcp-kodi /app/src/mcp-kodi
+RUN chmod 0755 /app/src/mcp-kodi /usr/local/bin/mcp-proxy
+
+ENV MCP_KODI_PROFILE=light
+USER 1000:1000
 
 CMD ["/app/src/mcp-kodi"]

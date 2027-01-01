@@ -279,18 +279,17 @@ mk_config_instance_names (MkConfig *self)
   return g_list_sort (keys, (GCompareFunc) g_strcmp0);
 }
 
+const char *
+mk_profile_name (MkProfile profile)
+{
+  return profile == MK_PROFILE_ADMIN ? "admin" : "light";
+}
+
 MkProfile
 mk_config_get_profile (MkConfig *self)
 {
   g_return_val_if_fail (self != NULL, MK_PROFILE_LIGHT);
   return self->profile;
-}
-
-void
-mk_config_set_profile (MkConfig *self, MkProfile profile)
-{
-  g_return_if_fail (self != NULL);
-  self->profile = profile;
 }
 
 /* ---- parsing ------------------------------------------------------------- */
