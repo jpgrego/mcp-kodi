@@ -10,8 +10,9 @@ control a [Kodi](https://kodi.tv) media player over Kodi's JSON-RPC API. Written
 in C on the GLib stack.
 
 There is **no user-facing CLI**: you talk to the AI, the AI calls this server's
-tools, and the server speaks JSON-RPC to Kodi. The only interface is MCP over
-stdio.
+tools, and the server speaks JSON-RPC to Kodi. The C server's only interface is
+MCP over stdio; the container image adds an `mcp-proxy` wrapper to expose
+Streamable HTTP at `/mcp` (see Container image below).
 
 **Where this is going.** The plan is a complete, full-featured package that lets
 any MCP-compatible AI transform the entire media-player experience — not just
@@ -64,6 +65,7 @@ boxes when `instance` is omitted).
 | Tool            | What it does |
 |-----------------|--------------|
 | `playfile`      | Play one file by path (typically a `searchmedia` result's `file`). Kodi auto-selects the audio/video player. Works for any reachable path, in-library or not. A file missing from disk (stale library entry) is reported as an error. |
+| `playfile_with_audio_and_subtitle` | Start playback of a video file by path and select its audio track and/or subtitle once it starts. Give at least one of `audio`/`subtitle`; video only. Returns the player-state snapshot. |
 | `queue`         | Append an item behind the one now playing (a `searchmedia` library id `type`+`id`, or a `file` path); `next: true` inserts it right after the current item. Something must already be playing. A file missing from disk is refused. |
 | `getplaylist`   | Read a queue without changing it — the active player's playlist, or a named one (`audio`/`video`/`picture`), plus the now-playing position. Read-only; an empty queue is an empty list. |
 | `dropplaylists` | Empty **all** queues (audio, video, picture) in one call. The current item keeps playing — only the items queued behind it are removed. Not undoable; inspect with `getplaylist` first if the content matters. |
@@ -74,7 +76,7 @@ boxes when `instance` is omitted).
 |------|--------------|
 | `library_scan` | Scan the video and audio libraries for new items (`light`). |
 | `jellyfin_library_sync` | Sync one Jellyfin library into Kodi by its 32-hex library id (`light`). |
-| `jellyfin_refresh_boxsets` | Refresh the boxsets of one Jellyfin library (`light`). |
+| `jellyfin_refresh_boxsets` | Refresh the Jellyfin addon's boxsets. Global addon operation; takes no library id (`light`). |
 | `jellyfin_library_repair` | Repair one Jellyfin library by removing and re-adding it (`admin`). |
 | `jellyfin_library_remove` | Remove one Jellyfin library from Kodi (`admin`). |
 | `library_clean` | Remove library items whose files no longer exist (`admin`). |
@@ -93,19 +95,26 @@ boxes when `instance` is omitted).
 | `history`   | List recently played items from the **local** playback log, written as a side effect of every playback-affecting call. Optional ISO-8601 `since`/`until` window plus app-side filters — `media`, `kind`, `artist`, free-text `match`, exact `id` — all AND-combined, with `limit`/`offset`/`order` paging and a `count`-only mode. Reads only the local log — no Kodi call, so it works even when no box is reachable. Omitted `instance` returns **all** boxes. |
 | `instances` | Read or modify the server's own instance config (`get`/`set`/`remove`). Makes no Kodi call; never returns stored passwords. Also reports the server's build ID (`build`), the same one shown in `serverInfo.version` and the session instructions, so an assistant can spot a stale binary. Available in the `admin` profile. |
 
-Most action tools return a small player-state snapshot — `{ "state":
+Most action tools return a small player-state snapshot, `{ "state":
 "playing"|"paused"|"stopped", "type", "time", "totaltime", "progress",
-"nowplaying": { "media", "id", "file", "label", "title", … } }` — keeping the
+"nowplaying": { "media", "id", "file", "label", "title", … } }`, keeping the
 player status (`state`/`type`/`time`/`totaltime` plus a legible `progress` clause
 like `"15:38 / 46:40 (33%)"`) at the top and nesting the loaded media under
 `nowplaying`, with its per-media fields where they apply (`artist`, `album`,
-`track`, `showtitle`, `season`, `episode`) — so the assistant always sees the
-effect of its action: this covers
-`play`/`pause`/`stop`, `playfile`, `queue`, `dropplaylists`, and `nowplaying`. The
-audio tools `volume`/`mute`/`unmute` return `{ "muted", "volume" }` (`volume`
-also adds the `min`/`max` bounds). The read tools (`searchmedia`,
-`contributors`, `getplaylist`, `history`) return their own paged result
-envelopes.
+`track`, `showtitle`, `season`, `episode`), so the assistant always sees the
+effect of its action. This covers `play`/`pause`/`stop`/`skipnext`/
+`skipprevious`, `playfile`, `queue`, `dropplaylists`, `nowplaying`,
+`set_audio_and_subtitle` and `playfile_with_audio_and_subtitle`; the two
+subtitle/audio tools add a top-level `audio`/`subtitle` summary. The audio tools
+`volume`/`mute`/`unmute` return `{ "muted", "volume" }` (`volume` also adds the
+`min`/`max` bounds), and `notify` returns its confirmation echo. The read tools
+(`searchmedia`, `contributors`, `getplaylist`, `history`) return their own paged
+result envelopes, and `audio_and_subtitle_info` returns the stream-details
+envelope. The library, Jellyfin, addon, settings and power tools each return a
+small acknowledgement object stating what was done, such as `{ "video",
+"audio" }`, `{ "library_id", "mode" }`, `{ "total", "addons" }`, `{ "id",
+"value" }` or `{ "action" }`, described inline in each tool's description and
+output schema.
 
 Every offered tool declares these shapes as an MCP `outputSchema`
 (spec revision 2025-06-18) and mirrors each successful result as
@@ -117,10 +126,10 @@ model.
 ## Tool profiles
 
 `MCP_KODI_PROFILE` selects the tool surface at startup. The value is `light`
-(default) or `admin`; any other value fails startup with an error naming the
-variable. A tool outside the active profile is omitted from `tools/list`, and a
-call to it returns a clean tool error naming the profile before any Kodi
-request.
+(default) or `admin`, matched case-insensitively; any other value fails startup
+with an error naming the variable. A tool outside the active profile is omitted
+from `tools/list`, and a call to it returns a clean tool error naming the
+profile before any Kodi request.
 
 `light` (23 tools): `play`, `pause`, `stop`, `skipnext`, `skipprevious`,
 `mute`, `unmute`, `volume`, `nowplaying`, `notify`, `searchmedia`,
@@ -137,7 +146,9 @@ request.
 The library, Jellyfin, addon, settings and power tools in the table above are
 new in this fork. The `rpc` escape hatch is offered by no profile: it is absent
 from `tools/list` under both profiles and a call to it is refused with a profile
-error.
+error. The legacy `allow_rpc` instance field is still accepted, serialised and
+reported by `instances get` for config compatibility, but it no longer enables
+any tool.
 
 See the full Kodi method surface in
 [docs/kodi-jsonrpc-catalog.md](docs/kodi-jsonrpc-catalog.md).
@@ -174,14 +185,13 @@ the MCP server is loaded, just tell the assistant about your Kodi — its addres
 and login — and it registers the instance for you through the `instances` tool
 (`set`), writing the entry into the config file.
 
-You can also **do it by hand**, by editing `config.json` directly. The password
-is deliberately *off-limits* to the AI, so hand-editing is the only way to set
-it:
+You can also **do it by hand**, by editing `config.json` directly. Hand-editing
+avoids handing the password to the assistant:
 
-- **The password.** `auth` is write-only; the `instances` tool never returns a
-  stored password, so the assistant can register a box but can never read back
-  the credentials. If you'd rather the AI never see the password at all, type it
-  into the file yourself.
+- **The password.** `auth` is write-only: the `instances` tool can write
+  credentials through `set`, but it never returns a stored password (it reports
+  only `has_auth`). If you would rather the assistant never see the password at
+  all, type it into the file yourself.
 
 ### The config file
 
@@ -208,15 +218,21 @@ map of named Kodi instances and names one `default`:
 | `auth`      | HTTP Basic credentials as `user:pass`. Write-only — never returned by `instances get`. |
 | `scheme`    | `http` or `https` (default `https`). |
 | `insecure`  | `true` accepts a self-signed cert — the JSON equivalent of `curl -k`. |
+| `allow_rpc` | Legacy boolean, accepted and preserved when present. Reported by `instances get` but has no effect: the `rpc` tool is not offered in any profile. |
 
 The file is created `0600` in a `0700` directory (it holds passwords) and is
 written back atomically when the `instances` tool changes it.
 
-**No config file?** A single box can be defined entirely from the environment,
-applied to an implicit `default` instance: `KODI_HOST`, `KODI_AUTH`,
-`KODI_SCHEME`, and `-k` in `KODI_CURL_OPTS` (→ `insecure`). `MCP_KODI_PROFILE`
-selects the tool profile (`light` or `admin`; see Tool profiles). With neither a
-file nor env, the server exits with a clear error telling you to configure.
+**No config file?** A single box can be defined entirely from the environment.
+With `KODI_HOST` set, the server replaces the configured instances with one
+synthetic instance named `env` (made the default) built from `KODI_HOST`,
+`KODI_AUTH`, `KODI_SCHEME`, and `-k` in `KODI_CURL_OPTS` (→ `insecure`). Without
+`KODI_HOST`, `KODI_AUTH`, `KODI_SCHEME` and `KODI_CURL_OPTS` adjust the default
+instance in place, creating one named `default` when no file was loaded.
+`MCP_KODI_PROFILE` selects the tool profile (`light` or `admin`, matched
+case-insensitively; see Tool profiles). With neither a file nor env, the server
+starts with an empty config rather than exiting; tool calls then fail with a
+clear no-instance error until you configure one.
 
 A legacy `version: 1` flat file (single top-level `host`/`auth`/…) is read as one
 instance named `default` and rewritten in the `version: 2` shape on the next save.
@@ -258,19 +274,35 @@ living room?"* (`nowplaying`), *"find Pink Floyd's Animals and play it"* (`searc
 ## Container image
 
 The `Dockerfile` builds a runtime image with `/app/src/mcp-kodi` and the Python
-`mcp-proxy` package (`mcp-proxy==0.15.4`), which exposes the stdio server over
-Streamable HTTP at `/mcp`. The C server stays stdio-only. The image runs as
-uid 1000 with `/bin/sh`.
+`mcp-proxy` package (`mcp-proxy==0.15.4`). The C server itself is stdio-only;
+the container's `mcp-proxy` wrapper exposes it over Streamable HTTP at `/mcp`.
+The image runs as uid 1000 with `/bin/sh`.
 
-The deployment runs the image with this command (admin uses port 8081 and its
-own `--allowed-host`):
+The deployment runs the image with these commands; the light profile listens on
+port 8080 and the admin profile on port 8081 with its own `--allowed-host`:
 
 ```sh
-sh -c "export KODI_AUTH=$KODI_USER:$KODI_PASSWORD; exec mcp-proxy --pass-environment --host=0.0.0.0 --port 8080 --allowed-host kodi-mcp-light.servarr.svc.cluster.local:8080 -- /app/src/mcp-kodi"
+sh -c 'export KODI_AUTH=$KODI_USER:$KODI_PASSWORD; exec mcp-proxy --pass-environment --host=0.0.0.0 --port 8080 --allowed-host kodi-mcp-light.servarr.svc.cluster.local:8080 -- /app/src/mcp-kodi'
+sh -c 'export MCP_KODI_PROFILE=admin; export KODI_AUTH=$KODI_USER:$KODI_PASSWORD; exec mcp-proxy --pass-environment --host=0.0.0.0 --port 8081 --allowed-host kodi-mcp-admin.servarr.svc.cluster.local:8081 -- /app/src/mcp-kodi'
 ```
 
-`--pass-environment` is required so `MCP_KODI_PROFILE`, `KODI_HOST`,
+The single quotes matter: `$KODI_USER` and `$KODI_PASSWORD` expand inside the
+container shell, not in the invoking shell. `KODI_USER` and `KODI_PASSWORD` are
+deployment-supplied values the command combines into `KODI_AUTH`; the server
+itself reads `KODI_AUTH`, not those two helper variables. The server default
+profile is `light`, so the admin example sets `MCP_KODI_PROFILE=admin`
+explicitly. `--pass-environment` is required so `MCP_KODI_PROFILE`, `KODI_HOST`,
 `KODI_AUTH` and `KODI_SCHEME` reach the mcp-kodi child process.
+
+**Network boundary and authentication.** `--allowed-host` only checks the HTTP
+`Host` header; it is not authentication. `mcp-proxy` adds no authentication of
+its own, so any client with network access to the bound port can invoke every
+tool of the active profile, including mutating and admin operations. Keep the
+port on a private network boundary (for example a cluster-internal Service not
+exposed outside the cluster, restricted with Kubernetes NetworkPolicy or an
+equivalent firewall). If the port must be reachable beyond that boundary, put an
+authenticating reverse proxy in front of it or require clients to authenticate
+there.
 
 | Variable | Example | Meaning |
 |----------|---------|---------|
@@ -278,11 +310,16 @@ sh -c "export KODI_AUTH=$KODI_USER:$KODI_PASSWORD; exec mcp-proxy --pass-environ
 | `KODI_HOST` | `10.237.100.82:8080` | Kodi JSON-RPC host and port. |
 | `KODI_SCHEME` | `http` | URL scheme for Kodi. |
 | `KODI_AUTH` | `user:password` | Kodi HTTP Basic credentials. |
+| `KODI_USER` | `kodi` | Deployment helper used by the example command to form `KODI_AUTH`; not read by the server. |
+| `KODI_PASSWORD` | `secret` | Deployment helper used by the example command to form `KODI_AUTH`; not read by the server. |
 
-The CI workflow builds the image on pull requests and on `main`. Pushing
-`registry.grego.pt/mcp-kodi:latest` is gated on the repository variable
-`REGISTRY_PUSH` set to `true`. Set the repository secrets `REGISTRY_USERNAME`
-and `REGISTRY_PASSWORD` for `registry.grego.pt`.
+The CI workflow (`.github/workflows/ci.yml`) builds the server and runs the unit
+tests and functional suite on pull requests, pushes to `main` and manual
+dispatch. The image workflow (`.github/workflows/image.yml`) is separate: it
+builds the Docker image on pull requests, pushes to `main` and manual dispatch,
+and publishes `registry.grego.pt/mcp-kodi:latest` only on a push to `main` when
+the repository variable `REGISTRY_PUSH` is `true`. Set the repository secrets
+`REGISTRY_USERNAME` and `REGISTRY_PASSWORD` for `registry.grego.pt`.
 
 ---
 
@@ -295,9 +332,16 @@ and `REGISTRY_PASSWORD` for `registry.grego.pt`.
   connection is encrypted, not authenticated against a CA — keep the proxy on a
   trusted network.
 - The `admin` profile includes destructive tools: `library_clean`,
-  `library_remove_item`, `jellyfin_library_remove`, `settings_set` and
-  `system_power`. Run the `light` profile for everyday control and grant the
-  `admin` profile only where those operations are intended.
+  `library_remove_item`, `jellyfin_library_repair`, `jellyfin_library_remove`,
+  `addon_execute`, `addon_set_enabled`, `settings_set`, `system_power` and
+  `instances` (which can overwrite or remove configured boxes). Run the `light`
+  profile for everyday control and grant the `admin` profile only where those
+  operations are intended.
+- The `light` profile is not read-only: it includes mutating playback and
+  library operations such as `stop`, `dropplaylists`, `playfile`,
+  `set_audio_and_subtitle`, `playfile_with_audio_and_subtitle`, `library_scan`,
+  `jellyfin_library_sync` and `jellyfin_refresh_boxsets`. Treat any client that
+  can call the server as able to change the player and library state.
 
 ---
 

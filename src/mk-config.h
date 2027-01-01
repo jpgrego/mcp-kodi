@@ -21,9 +21,9 @@ G_BEGIN_DECLS
  * "Living Room TV"), distinct from the instance's config key that tools
  * reference; NULL when unset. host is "host[:port]"; auth is "user:pass" for
  * HTTP Basic (or NULL); scheme is "http"/"https"; insecure accepts a
- * self-signed cert (curl -k). allow_rpc opts this box into the generic `rpc`
- * escape hatch: off by default, set only by hand-editing the config file —
- * never written by the `instances` tool. */
+ * self-signed cert (curl -k). allow_rpc is a legacy flag: it is accepted,
+ * preserved and reported, but the `rpc` tool is offered by no profile so it
+ * enables nothing today. */
 /* Config key of the synthetic instance KODI_HOST redirects to: an env override
  * names a box the config does not, so its play is logged under this neutral key
  * (with no display label) rather than masquerading as a configured instance. */

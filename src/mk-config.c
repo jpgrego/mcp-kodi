@@ -40,7 +40,7 @@ G_DEFINE_QUARK (mk-config-error-quark, mk_config_error)
  * @auth: HTTP Basic credentials as "user:pass", or NULL for none.
  * @scheme: URL scheme ("http"/"https"); NULL defaults to "https".
  * @insecure: TRUE to accept a self-signed TLS certificate (curl -k).
- * @allow_rpc: TRUE to opt this instance into the `rpc` escape hatch.
+ * @allow_rpc: legacy flag accepted and preserved for config compatibility.
  *
  * Allocates a new instance, duplicating all string arguments.
  *
@@ -617,8 +617,8 @@ mk_config_load (const char *path, GError **error)
  * Renders the config as pretty-printed JSON in the version-2 shape, with
  * instances emitted in sorted key order, the "name" (display label) and "auth"
  * members each omitted when the instance has none. "allow_rpc" is emitted only
- * when set, so a hand-enabled escape hatch survives a save while a box
- * that never opted in stays clean.
+ * when set, so the legacy flag survives a save while a box that never had it
+ * stays clean.
  *
  * @return a newly allocated JSON string; free with g_free().
  */

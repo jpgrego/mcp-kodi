@@ -43,9 +43,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 COPY --from=build /app/src/mcp-kodi /app/src/mcp-kodi
-RUN chmod 0755 /app/src/mcp-kodi /usr/local/bin/mcp-proxy
-
-ENV MCP_KODI_PROFILE=light
 USER 1000:1000
 
 CMD ["/app/src/mcp-kodi"]
