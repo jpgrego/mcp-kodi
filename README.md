@@ -300,7 +300,7 @@ deployment-supplied values the command combines into `KODI_AUTH`; the server
 itself reads `KODI_AUTH`, not those two helper variables. The server default
 profile is `light`, so the admin example sets `MCP_KODI_PROFILE=admin`
 explicitly. `--pass-environment` is required so `MCP_KODI_PROFILE`, `KODI_HOST`,
-`KODI_AUTH` and `KODI_SCHEME` reach the mcp-kodi child process.
+`KODI_AUTH`, `KODI_SCHEME` and `KODI_CURL_OPTS` reach the mcp-kodi child process.
 
 **Network boundary and authentication.** `--allowed-host` only checks the HTTP
 `Host` header; it is not authentication. The `mcp-proxy` commands shown above
