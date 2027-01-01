@@ -3506,20 +3506,26 @@ case_jellyfin_single_mode (void)
   MkTools *tools = make_tools (&cfg, &kodi);
 
   gboolean is_error = TRUE;
-  g_autofree char *args =
-    g_strdup_printf ("{ \"library_id\": \"%s\" }", HEX32);
   g_autoptr (JsonNode) p =
-    call_payload (tools, "jellyfin_refresh_boxsets", args, &is_error);
+    call_payload (tools, "jellyfin_refresh_boxsets", "{}", &is_error);
   MK_CHECK (!is_error);
   if (p != NULL && JSON_NODE_HOLDS_OBJECT (p))
-    MK_CHECK_STR_EQ (
-      json_object_get_string_member (json_node_get_object (p), "mode"),
-      "refreshboxsets");
+    {
+      JsonObject *o = json_node_get_object (p);
+      MK_CHECK_STR_EQ (json_object_get_string_member (o, "mode"),
+                       "refreshboxsets");
+      MK_CHECK (!json_object_has_member (o, "library_id"));
+    }
   MK_CHECK_INT_EQ (call_count ("Addons.ExecuteAddon"), 1);
   MK_CHECK (params_carry ("Addons.ExecuteAddon", "mode=refreshboxsets"));
+  const char *refresh_params = params_of ("Addons.ExecuteAddon");
+  MK_CHECK (refresh_params != NULL
+            && strstr (refresh_params, "&id=") == NULL);
 
   free_tools (tools, cfg, kodi);
 
+  g_autofree char *args =
+    g_strdup_printf ("{ \"library_id\": \"%s\" }", HEX32);
   tools = make_tools_admin (&cfg, &kodi);
   is_error = TRUE;
   g_autoptr (JsonNode) p2 =
@@ -3600,6 +3606,18 @@ case_library_remove_item (void)
                   &is_error);
   MK_CHECK (is_error);
 
+  gsize before = stub_kodi_methods->len;
+  is_error = FALSE;
+  g_autoptr (JsonNode) p4 =
+    call_payload (tools, "library_remove_item",
+                  "{ \"kind\": \"movie\", \"id\": null }", &is_error);
+  MK_CHECK (is_error);
+  if (p4 != NULL && JSON_NODE_HOLDS_OBJECT (p4))
+    MK_CHECK (strstr (json_object_get_string_member (json_node_get_object (p4),
+                                                      "error"),
+                      "id") != NULL);
+  MK_CHECK_INT_EQ (stub_kodi_methods->len, before);
+
   free_tools (tools, cfg, kodi);
 }
 
@@ -3637,6 +3655,17 @@ case_addons_list (void)
     "\"properties\":[\"name\",\"enabled\",\"version\",\"description\","
     "\"author\",\"summary\",\"broken\",\"path\"]"));
 
+  MK_CHECK (params_of ("Addons.GetAddons") != NULL
+            && strstr (params_of ("Addons.GetAddons"), "\"enabled\":") == NULL);
+
+  stub_kodi_set_response (
+    "Addons.GetAddons",
+    "{ \"addons\": ["
+    "    { \"addonid\": \"plugin.video.jellyfin\", \"name\": "
+    "\"Jellyfin\", \"enabled\": true, \"version\": \"2.0.10\" },"
+    "    { \"addonid\": \"plugin.video.old\", \"name\": "
+    "\"Old One\", \"enabled\": false, \"version\": \"1.0\" } ],"
+    "  \"limits\": { \"start\": 0, \"end\": 2, \"total\": 2 } }");
   is_error = TRUE;
   g_autoptr (JsonNode) p2 =
     call_payload (tools, "addons_list", "{ \"enabled\": true }", &is_error);
@@ -3645,6 +3674,9 @@ case_addons_list (void)
     {
       JsonObject *o = json_node_get_object (p2);
       MK_CHECK_INT_EQ (json_object_get_int_member (o, "total"), 2);
+      MK_CHECK_INT_EQ (
+        json_array_get_length (json_object_get_array_member (o, "addons")),
+        2);
     }
   MK_CHECK (params_any_carry ("Addons.GetAddons", "\"enabled\":true"));
 
@@ -3681,6 +3713,18 @@ case_addons_list (void)
     "Addons.GetAddonDetails",
     "\"properties\":[\"name\",\"enabled\",\"version\",\"description\","
     "\"author\",\"summary\",\"broken\",\"path\"]"));
+
+  stub_kodi_set_response ("Addons.GetAddonDetails",
+                          "{ \"unexpected\": true }");
+  is_error = FALSE;
+  g_autoptr (JsonNode) p4 =
+    call_payload (tools, "addons_list",
+                  "{ \"addonid\": \"plugin.video.jellyfin\" }", &is_error);
+  MK_CHECK (is_error);
+  if (p4 != NULL && JSON_NODE_HOLDS_OBJECT (p4))
+    MK_CHECK (strstr (json_object_get_string_member (json_node_get_object (p4),
+                                                      "error"),
+                      "no addon details") != NULL);
 
   free_tools (tools, cfg, kodi);
 }

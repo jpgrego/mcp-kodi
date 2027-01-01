@@ -701,9 +701,7 @@ static void reconcile_off_library_item (MkTools     *self,
  * This snapshot is also the **raw material the playback-history log reuses**:
  * the history record is composed straight from this object plus the instance
  * key and a capture timestamp, with
- * **no extra Kodi round-trip** beyond the calls below. The one exception is the
- * `rpc` escape hatch, which takes no snapshot of its own and so will issue one
- * post-call purely to feed history.
+ * **no extra Kodi round-trip** beyond the calls below.
  *
  * To be that single source of truth, the `Player.GetItem` call is widened
  * to also fetch the per-media identifiers history records:
@@ -1443,9 +1441,9 @@ handler_volume (MkTools *self, const MkToolDef *def, JsonObject *args,
  * state. Lists each configured instance — `{ key, name?, host, scheme, insecure,
  * has_auth, allow_rpc }` in sorted key order — alongside the `default` key.
  * Credentials are deliberately reduced to the boolean `has_auth`: the password
- * is write-only and never leaves the server. `allow_rpc` is reported read-only
- * so the caller can see which boxes permit the `rpc` escape hatch, but it
- * cannot be changed here — only by hand-editing the config file. `build` is
+ * is write-only and never leaves the server. `allow_rpc` is a legacy flag
+ * still reported read-only for config compatibility; no profile offers the
+ * `rpc` tool, so it enables nothing, and it cannot be changed here. `build` is
  * the server's build ID (mk_build_id()), so a caller can tell whether the
  * running binary matches the source it expects.
  *
@@ -1576,9 +1574,9 @@ handler_instances (MkTools *self, const MkToolDef *def, JsonObject *args,
       gboolean insecure  = (args != NULL && json_object_has_member (args, "insecure"))
                              ? json_object_get_boolean_member_with_default (args, "insecure", FALSE)
                              : (cur ? cur->insecure : FALSE);
-      /* allow_rpc is deliberately never read from @args: the escape-hatch
-       * gate is hand-edit-only, so the model cannot grant itself rpc. Preserve
-       * the existing value (FALSE for a brand-new instance). */
+      /* allow_rpc is a legacy flag: never read from @args, so the instances
+       * tool cannot change it. Preserve the existing value (FALSE for a
+       * brand-new instance). */
       gboolean allow_rpc = cur ? cur->allow_rpc : FALSE;
 
       /* mk_instance_new() copies every string, so reading from @cur here is safe
@@ -5226,166 +5224,6 @@ handler_dropplaylists (MkTools *self, const MkToolDef *def, JsonObject *args,
   return player_state (self, instance, error);
 }
 
-/* ---- rpc ------------------------------------------------------------------
- *
- * The escape hatch: send any JSON-RPC method to a box and return Kodi's raw
- * reply unshaped, for anything the dedicated tools don't model. Powerful and
- * unconstrained, so it is gated per instance behind the hand-edit-only
- * `allow_rpc` flag: an instance that has not opted in refuses the call before
- * it reaches Kodi, and
- * the flag can never be set through the `instances` tool — only the model's
- * operator can grant it.
- */
-
-/**
- * schema_rpc:
- * @self: the table (used to name the instances that permit the hatch).
- *
- * Schema for the `rpc` tool: the required `method`, an optional
- * `params` object, and the optional `instance`. The `method` description names
- * which configured instances currently permit `rpc` (those with `allow_rpc`),
- * so the caller knows where it can be used without trial and error.
- *
- * @return a newly allocated schema node.
- */
-static JsonNode *
-schema_rpc (MkTools *self)
-{
-  g_autoptr (JsonBuilder) b = json_builder_new ();
-  schema_begin (b);
-
-  prop_instance (b, self, FALSE);
-
-  /* List the boxes that have opted in, so the schema documents where the
-   * hatch is live. */
-  g_autoptr (GString) allowed = g_string_new (NULL);
-  GList *names = mk_config_instance_names (self->config);
-  for (GList *l = names; l != NULL; l = l->next)
-    {
-      MkInstance *inst = mk_config_get_instance (self->config, l->data);
-      if (inst != NULL && inst->allow_rpc)
-        {
-          if (allowed->len > 0)
-            g_string_append (allowed, ", ");
-          g_string_append (allowed, l->data);
-        }
-    }
-  g_list_free (names);
-
-  g_autoptr (GString) mdesc = g_string_new (
-    "JSON-RPC method to invoke verbatim, e.g. \"GUI.ActivateWindow\" or "
-    "\"Input.Up\". Returns Kodi's raw result unchanged. Escape hatch for methods "
-    "the dedicated tools don't model — disabled unless the target instance has "
-    "opted in (\"allow_rpc\" in the server config, set by hand only). ");
-  if (allowed->len > 0)
-    g_string_append_printf (mdesc, "Currently permitted on: %s.", allowed->str);
-  else
-    g_string_append (mdesc, "No configured instance currently permits it.");
-  prop_typed (b, "method", "string", mdesc->str);
-
-  prop_typed (b, "params", "object",
-              "Parameters object passed straight through to the method. Omit for "
-              "a method that takes none.");
-
-  static const char *const required[] = { "method", NULL };
-  schema_end (b, required);
-  return json_builder_get_root (b);
-}
-
-/**
- * handler_rpc:
- * @self: the tool table.
- * @def: this tool's row (unused).
- * @args: the call arguments; `method` and optional `params`/`instance`.
- * @error: return location for a GError, or NULL.
- *
- * Implements the `rpc` escape hatch: builds the JSON-RPC envelope and
- * POSTs it to the resolved instance, returning Kodi's `result`
- * **verbatim** — no shaping, unlike every other tool. A Kodi `error` surfaces as
- * a tool error.
- *
- * Gated per instance: unless the target instance's config sets
- * `allow_rpc: true` the call is refused here, before any Kodi request, with a
- * clean tool error naming the instance and the flag. The gate is hand-edit-only
- * — it cannot be flipped through the `instances` tool — so the model can never
- * grant itself the hatch. An instance that is not configured at all is left to
- * mk_kodi_call(), which reports the usual no-instance comms error.
- *
- * @return Kodi's raw result node, or NULL with @error set (missing `method`,
- *         the hatch disabled, ill-typed `params`, or a call failure).
- */
-static JsonNode *
-handler_rpc (MkTools *self, const MkToolDef *def, JsonObject *args,
-             GError **error)
-{
-  (void) def;
-  const char *instance = arg_instance (args);
-  const char *method = arg_str (args, "method", NULL);
-  if (method == NULL || method[0] == '\0')
-    {
-      g_set_error (error, MK_TOOLS_ERROR, MK_TOOLS_ERROR_INVALID_ARGS,
-                   "rpc: \"method\" is required");
-      return NULL;
-    }
-
-  /* The escape-hatch gate: a configured instance must have opted in. An
-   * unconfigured instance falls through to mk_kodi_call()'s no-instance error. */
-  MkInstance *inst = mk_config_get_instance (self->config, instance);
-  if (inst != NULL && !inst->allow_rpc)
-    {
-      const char *name = instance ? instance
-                                  : mk_config_get_default (self->config);
-      g_set_error (error, MK_TOOLS_ERROR, MK_TOOLS_ERROR_INVALID_ARGS,
-                   "rpc: the escape hatch is disabled for instance \"%s\". "
-                   "Enable it by setting \"allow_rpc\": true on that instance in "
-                   "the server config file by hand; it cannot be enabled via "
-                   "the instances tool.",
-                   name ? name : "(default)");
-      return NULL;
-    }
-
-  /* Optional params: pass the object straight through (borrowed). An explicit
-   * null or an absent member means "no params"; any other type is a usage
-   * error. */
-  JsonNode *params = NULL;
-  if (args != NULL && json_object_has_member (args, "params"))
-    {
-      JsonNode *p = json_object_get_member (args, "params");
-      if (p != NULL && JSON_NODE_HOLDS_OBJECT (p))
-        params = p;
-      else if (p != NULL && !JSON_NODE_HOLDS_NULL (p))
-        {
-          g_set_error (error, MK_TOOLS_ERROR, MK_TOOLS_ERROR_INVALID_ARGS,
-                       "rpc: \"params\" must be an object");
-          return NULL;
-        }
-    }
-
-  g_autoptr (JsonNode) result =
-    mk_kodi_call (self->kodi, instance, method, params, error);
-  if (result == NULL)
-    return NULL;
-
-  /* rpc returns Kodi's raw result and takes no snapshot of its own, so
-   * a hand-rolled Player.Open would slip past history. After a *successful*
-   * call, take one player_state() snapshot purely to feed the log — it records
-   * as a side effect. This must NOT change rpc's verbatim return, so the
-   * snapshot and any error are discarded. A non-playback rpc
-   * just yields a stopped or duplicate snapshot that records nothing,
-   * costing only the cheap Player.GetActivePlayers probe. A brief settle delay
-   * (as the Buttons use) lets a hand-rolled Player.Open register an active
-   * player before we snapshot, so the capture isn't lost to the start-up race. */
-  if (self->history != NULL)
-    {
-      g_usleep (MK_BUTTON_SETTLE_US);
-      g_autoptr (GError) ignored = NULL;
-      g_autoptr (JsonNode) snap = player_state (self, instance, &ignored);
-      (void) snap;
-    }
-
-  return g_steal_pointer (&result);
-}
-
 /* ---- History tool ---------------------------------------------------------- */
 
 #define MK_HISTORY_DEFAULT_LIMIT 50   /* newest-in-window cap when omitted */
@@ -5753,7 +5591,7 @@ out_schema_instances (MkTools *self)
   prop_array_obj (b, "instances",
                   "{ \"key\", \"name\"?, \"host\", \"scheme\", \"insecure\", "
                   "\"has_auth\", \"allow_rpc\" } — has_auth stands in for the "
-                  "write-only password; allow_rpc is read-only here.",
+                  "write-only password; allow_rpc is a legacy read-only flag.",
                   "The configured instances, in sorted key order.");
   prop_typed (b, "build", "string",
               "Build ID of this MCP server binary (version plus git "
@@ -6109,8 +5947,10 @@ jellyfin_execute (MkTools     *self,
                   const char  *library_id,
                   GError     **error)
 {
-  g_autofree char *params_str = g_strdup_printf ("?mode=%s&id=%s", mode,
-                                                 library_id);
+  g_autofree char *params_str =
+    library_id != NULL
+      ? g_strdup_printf ("?mode=%s&id=%s", mode, library_id)
+      : g_strdup_printf ("?mode=%s", mode);
   g_autoptr (JsonBuilder) b = json_builder_new ();
   json_builder_begin_object (b);
   json_builder_set_member_name (b, "addonid");
@@ -6164,8 +6004,8 @@ schema_addons_list (MkTools *self)
   prop_typed (b, "addonid", "string",
               "Return the details of this one addon instead of listing all.");
   prop_typed (b, "enabled", "boolean",
-              "When listing all addons, keep only those with this enabled "
-              "state.");
+              "When listing all addons, ask Kodi to return only those with "
+              "this enabled state.");
   schema_end (b, NULL);
   return json_builder_get_root (b);
 }
@@ -6271,6 +6111,18 @@ out_schema_jellyfin_mode (MkTools *self)
               "The Jellyfin library id the addon was run against.");
   prop_typed (b, "mode", "string", "The addon mode that was executed.");
   static const char *const required[] = { "library_id", "mode", NULL };
+  schema_end (b, required);
+  return json_builder_get_root (b);
+}
+
+static JsonNode *
+out_schema_jellyfin_refresh (MkTools *self)
+{
+  (void) self;
+  g_autoptr (JsonBuilder) b = json_builder_new ();
+  schema_begin (b);
+  prop_typed (b, "mode", "string", "The addon mode that was executed.");
+  static const char *const required[] = { "mode", NULL };
   schema_end (b, required);
   return json_builder_get_root (b);
 }
@@ -6498,6 +6350,26 @@ handler_jellyfin_library (MkTools     *self,
 }
 
 static JsonNode *
+handler_jellyfin_refresh_boxsets (MkTools     *self,
+                                  const MkToolDef *def,
+                                  JsonObject      *args,
+                                  GError         **error)
+{
+  (void) def;
+  const char *instance = arg_instance (args);
+  g_autoptr (JsonNode) r =
+    jellyfin_execute (self, instance, "refreshboxsets", NULL, error);
+  if (r == NULL)
+    return NULL;
+  g_autoptr (JsonBuilder) b = json_builder_new ();
+  json_builder_begin_object (b);
+  json_builder_set_member_name (b, "mode");
+  json_builder_add_string_value (b, "refreshboxsets");
+  json_builder_end_object (b);
+  return json_builder_get_root (b);
+}
+
+static JsonNode *
 handler_library_remove_item (MkTools     *self,
                              const MkToolDef *def,
                              JsonObject      *args,
@@ -6535,13 +6407,16 @@ handler_library_remove_item (MkTools     *self,
                    "episode, tvshow, musicvideo");
       return NULL;
     }
-  gint64 id = 0;
-  if (!arg_int (args, "id", &id))
+  JsonNode *idnode = args != NULL ? json_object_get_member (args, "id") : NULL;
+  if (idnode == NULL || !JSON_NODE_HOLDS_VALUE (idnode)
+      || json_node_get_value_type (idnode) != G_TYPE_INT64)
     {
       g_set_error (error, MK_TOOLS_ERROR, MK_TOOLS_ERROR_INVALID_ARGS,
-                   "library_remove_item: \"id\" is required");
+                   "library_remove_item: \"id\" is required and must be an "
+                   "integer");
       return NULL;
     }
+  gint64 id = json_node_get_int (idnode);
   g_autoptr (JsonBuilder) b = json_builder_new ();
   json_builder_begin_object (b);
   json_builder_set_member_name (b, idkey);
@@ -6620,15 +6495,9 @@ handler_addons_list (MkTools     *self,
                       error);
       if (det == NULL)
         return NULL;
-      if (!JSON_NODE_HOLDS_OBJECT (det))
-        {
-          g_set_error (error, MK_TOOLS_ERROR, MK_TOOLS_ERROR_KODI_FAILED,
-                       "addons_list: Kodi returned no addon details for \"%s\"",
-                       addonid);
-          return NULL;
-        }
-      JsonNode *anode =
-        json_object_get_member (json_node_get_object (det), "addon");
+      JsonNode *anode = NULL;
+      if (JSON_NODE_HOLDS_OBJECT (det))
+        anode = json_object_get_member (json_node_get_object (det), "addon");
       if (anode == NULL || !JSON_NODE_HOLDS_OBJECT (anode))
         {
           g_set_error (error, MK_TOOLS_ERROR, MK_TOOLS_ERROR_KODI_FAILED,
@@ -6661,8 +6530,9 @@ handler_addons_list (MkTools     *self,
         mk_kodi_call (self->kodi, instance, "Addons.GetAddons", params, error);
       if (all == NULL)
         return NULL;
-      JsonNode *anode =
-        json_object_get_member (json_node_get_object (all), "addons");
+      JsonNode *anode = NULL;
+      if (JSON_NODE_HOLDS_OBJECT (all))
+        anode = json_object_get_member (json_node_get_object (all), "addons");
       if (anode != NULL && JSON_NODE_HOLDS_ARRAY (anode))
         {
           JsonArray *arr = json_node_get_array (anode);
@@ -6670,10 +6540,6 @@ handler_addons_list (MkTools     *self,
             {
               JsonObject *e = json_array_get_object_element (arr, i);
               if (e == NULL)
-                continue;
-              if (have_enabled &&
-                  json_object_get_boolean_member_with_default (e, "enabled",
-                                                               FALSE) != want)
                 continue;
               addons_row (b, e);
               n++;
@@ -6961,10 +6827,11 @@ handler_system_power (MkTools     *self,
 /* ---- The tool table -------------------------------------------------------
  *
  * The tools are grouped by tool kind — Buttons, Knobs, config, search,
- * playback, history, and the rpc escape hatch. Each tool is a
- * `{ name, description, schema, handler, action, out_schema }` row; a NULL
- * handler yields a clean "not implemented" result, a NULL out_schema means
- * the result has no fixed shape to declare (`rpc`).
+ * playback, history, library/Jellyfin/addon/settings/power, and the rpc row.
+ * Each tool is a `{ name, description, schema, handler, action, out_schema,
+ * profile }` row; a NULL handler yields a clean "not implemented" result, a
+ * NULL out_schema means the result has no fixed shape to declare, and profile
+ * selects which tool surface offers the row.
  */
 static const MkToolDef mk_tool_defs[] = {
   /* ---- Buttons — argument-free remote keypresses via Input.ExecuteAction.
@@ -7211,9 +7078,9 @@ static const MkToolDef mk_tool_defs[] = {
    * @param name|host|auth|scheme|insecure|default: instance fields for "set".
    * @return the resulting instance list (instances_list()): `{ "default": <key>,
    *         "instances": [ { "key", "name"?, "host", "scheme", "insecure",
-   *         "has_auth", "allow_rpc" } ], "build" }`. `allow_rpc` is read-only
-   *         here — it can only be changed by hand-editing the config file.
-   *         `build` is this server's build ID.
+   *         "has_auth", "allow_rpc" } ], "build" }`. `allow_rpc` is a legacy
+   *         read-only flag; it enables nothing. `build` is this server's build
+   *         ID.
    */
   { "instances", "Read or modify the configured Kodi instances "
                  "(action: get/set/remove). Manages the MCP server's own "
@@ -7671,12 +7538,12 @@ static const MkToolDef mk_tool_defs[] = {
     out_schema_jellyfin_sync, MK_TOOL_PROFILE_LIGHT },
 
   { "jellyfin_refresh_boxsets",
-    "Refresh the boxsets of one Jellyfin library: Addons.ExecuteAddon on "
-    "plugin.video.jellyfin with mode refreshboxsets, taking the 32-hex "
-    "Jellyfin library id. Returns { \"library_id\", \"mode\": "
+    "Refresh the Jellyfin addon's boxsets: Addons.ExecuteAddon on "
+    "plugin.video.jellyfin with mode refreshboxsets. This is a global addon "
+    "operation and takes no library id. Returns { \"mode\": "
     "\"refreshboxsets\" }.",
-    schema_jellyfin_library, handler_jellyfin_library, "refreshboxsets",
-    out_schema_jellyfin_mode, MK_TOOL_PROFILE_LIGHT },
+    schema_instance_only, handler_jellyfin_refresh_boxsets, NULL,
+    out_schema_jellyfin_refresh, MK_TOOL_PROFILE_LIGHT },
 
   { "jellyfin_library_repair",
     "Repair one Jellyfin library: Addons.ExecuteAddon on plugin.video.jellyfin "
@@ -7748,37 +7615,21 @@ static const MkToolDef mk_tool_defs[] = {
     schema_system_power, handler_system_power, NULL,
     out_schema_power, MK_TOOL_PROFILE_ADMIN },
 
-  /* ---- Escape hatch — raw JSON-RPC passthrough, opt-in per instance
-   *      (gated by `allow_rpc`). ---- */
+  /* ---- Escape hatch — the rpc row stays so a call reports a clean profile
+   *      error naming the tool. No profile offers it, so its schema and
+   *      handler are never reached and are NULL. ---- */
 
   /**
    * rpc (Escape hatch):
    *
-   * Send any JSON-RPC method to a Kodi box and get its reply back unchanged —
-   * the catch-all for anything the dedicated tools don't model.
-   * Builds the JSON-RPC envelope and POSTs it to the target instance, returning
-   * Kodi's raw `result` verbatim; a Kodi error becomes a tool error.
-   *
-   * Powerful and unconstrained, so it is OFF by default and gated per instance:
-   * a box permits it only when its server config sets `allow_rpc: true`,
-   * which is set by hand-editing the config file and cannot be enabled through
-   * the `instances` tool. Calling `rpc` on an instance that has not opted in
-   * returns a clean tool error and makes no Kodi request.
-   *
-   * Call:  <method> with the given <params>, returning Kodi's raw result.
-   * @param method (required): the JSON-RPC method, e.g. "GUI.ActivateWindow".
-   * @param params: parameters object passed straight through (optional).
-   * @param instance (optional): the Kodi instance to target; omitted uses the
-   *        configured default. The instance must have `allow_rpc` set.
-   * @return Kodi's raw `result` for the method, unshaped. On a disabled instance
-   *         or a Kodi error, an `isError` result with the detail instead.
+   * Not offered by any profile: a call to `rpc` returns a clean tool error
+   * naming the active profile before any Kodi request. The row stays in the
+   * table so that error names the tool; the legacy `allow_rpc` instance flag
+   * is still accepted and reported but no longer enables anything.
    */
   { "rpc", "Escape hatch: send a raw JSON-RPC method to Kodi and return its "
-           "reply unchanged. Disabled unless the target instance has opted in "
-           "(allow_rpc in the server config, set by hand only).",
-    /* No out_schema: the result is Kodi's raw reply, verbatim — there is no
-     * fixed shape to declare, and it need not even be an object. */
-    schema_rpc, handler_rpc, NULL, NULL, MK_TOOL_PROFILE_NONE },
+           "reply unchanged. Not offered in any profile.",
+    NULL, NULL, NULL, NULL, MK_TOOL_PROFILE_NONE },
 };
 
 /**
@@ -8219,7 +8070,7 @@ mk_tools_free (MkTools *self)
  * mk_tools_count:
  * @self: the table.
  *
- * @return the number of tools in the table.
+ * @return the number of tools offered in the active profile.
  */
 guint
 mk_tools_count (MkTools *self)
@@ -8237,10 +8088,9 @@ mk_tools_count (MkTools *self)
  * mk_tools_list:
  * @self: the table.
  *
- * Renders every tool as `{ "name", "description", "inputSchema",
- * "outputSchema"? }` for `tools/list` — `outputSchema` only for tools that
- * declare a result shape (all but `rpc`). With no tools wired yet this is an
- * empty array.
+ * Renders every tool offered in the active profile as `{ "name",
+ * "description", "inputSchema", "outputSchema"? }` for `tools/list` —
+ * `outputSchema` only for tools that declare a result shape.
  *
  * @return a newly allocated JSON array node; free with json_node_unref().
  */
@@ -8281,7 +8131,9 @@ mk_tools_list (MkTools *self)
  * @arguments: the call's "arguments" object, or NULL.
  * @error: return location for a GError, or NULL.
  *
- * Dispatches a `tools/call`. For a known tool, returns the result
+ * Dispatches a `tools/call`. A tool outside the active profile is refused with
+ * a clean tool error naming the profile before any Kodi request. For a tool
+ * offered in the active profile, returns the result
  * envelope: on success the handler's JSON as text with `isError: false` —
  * mirrored as `structuredContent` when the tool declares an outputSchema; on
  * a handler failure (or a not-yet-implemented tool) the detail as JSON text
