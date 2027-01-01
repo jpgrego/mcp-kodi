@@ -85,8 +85,7 @@ case_tools_list_shape (void)
   MK_CHECK_INT_EQ (json_array_get_length (arr), count);
 
   /* every entry is { name:string, description:string, inputSchema:object };
-   * every tool but rpc also declares an outputSchema object, rpc none (its
-   * result is Kodi's raw reply, shapeless by design) */
+   * every offered tool also declares an outputSchema object */
   gboolean all_well_formed = TRUE;
   gboolean out_schemas_ok = TRUE;
   gboolean saw_noop = FALSE;

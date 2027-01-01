@@ -27,11 +27,7 @@
  * building the canonical now-playing snapshot (player_state() — state, type,
  * file, label, title, time, totaltime). History **reuses that exact
  * snapshot**; a record is composed from it plus the instance key and a
- * capture timestamp, with no extra Kodi round-trip. The lone exception is the
- * `rpc` escape hatch, which returns Kodi's raw result and takes no snapshot —
- * so after a successful `rpc` it issues one extra snapshot purely to feed
- * history, as a side effect that must not change `rpc`'s verbatim return. That
- * wiring lands with the write path.
+ * capture timestamp, with no extra Kodi round-trip.
  *
  * Entry fields (the per-item fields are now all settled; only how the wider
  * GetItem is sourced and any deeper metadata remain open):

@@ -5,8 +5,8 @@
  *
  * Companion to test-tools.c. Where that suite covers tools/list, the unknown
  * tool, and nowplaying, this one exercises the OTHER handlers — searchmedia, contributors,
- * playfile, the transport Buttons, mute/unmute, the rpc escape hatch and its
- * gate, plus a handler failure path — all driven against the *programmable* stub
+ * playfile, the transport Buttons, mute/unmute, the refused rpc tool, plus a
+ * handler failure path, all driven against the *programmable* stub
  * (stub-kodi-prog.c): each handler's Kodi calls are answered with realistic
  * canned `result`s the case sets up first, so there is ZERO network or file I/O.
  * The history write path is stubbed too (stub-history.c, no disk). The stubs
@@ -35,9 +35,9 @@ extern int        stub_history_record_calls;
 extern void       stub_history_reset (void);
 
 /* Build a tools table over a two-instance config and the programmable stub
- * Kodi client. "default" is the (rpc-disabled) default box; "rpcbox" has
- * allow_rpc set, so the rpc-gate tests have both sides to exercise. Out-params
- * hand back the owned pieces so the case can free them. */
+ * Kodi client. "default" has allow_rpc unset; "rpcbox" sets the legacy
+ * allow_rpc flag, so the refusal tests show it no longer enables anything.
+ * Out-params hand back the owned pieces so the case can free them. */
 static MkTools *
 make_tools (MkConfig **out_cfg, MkKodi **out_kodi)
 {
@@ -2707,7 +2707,7 @@ case_unmute (void)
   free_tools (tools, cfg, kodi);
 }
 
-/* ---- rpc gate -------------------------------------------------------------- */
+/* ---- rpc refusal ----------------------------------------------------------- */
 
 static void
 case_rpc_disabled (void)
@@ -3726,6 +3726,26 @@ case_addons_list (void)
                                                       "error"),
                       "no addon details") != NULL);
 
+  stub_kodi_set_response ("Addons.GetAddons", "\"not-an-object\"");
+  is_error = FALSE;
+  g_autoptr (JsonNode) p5 =
+    call_payload (tools, "addons_list", "{}", &is_error);
+  MK_CHECK (is_error);
+  if (p5 != NULL && JSON_NODE_HOLDS_OBJECT (p5))
+    MK_CHECK (strstr (json_object_get_string_member (json_node_get_object (p5),
+                                                      "error"),
+                      "no addons array") != NULL);
+
+  stub_kodi_set_response ("Addons.GetAddons", "{ \"unexpected\": true }");
+  is_error = FALSE;
+  g_autoptr (JsonNode) p6 =
+    call_payload (tools, "addons_list", "{}", &is_error);
+  MK_CHECK (is_error);
+  if (p6 != NULL && JSON_NODE_HOLDS_OBJECT (p6))
+    MK_CHECK (strstr (json_object_get_string_member (json_node_get_object (p6),
+                                                      "error"),
+                      "no addons array") != NULL);
+
   free_tools (tools, cfg, kodi);
 }
 
@@ -3812,6 +3832,7 @@ case_settings_get (void)
       MK_CHECK_INT_EQ (json_object_get_int_member (o, "total"), 2);
     }
   MK_CHECK (called ("Settings.GetSettings"));
+  MK_CHECK (params_carry ("Settings.GetSettings", "\"level\":\"expert\""));
 
   is_error = TRUE;
   g_autoptr (JsonNode) p2 =
@@ -3834,6 +3855,16 @@ case_settings_get (void)
     }
   MK_CHECK (called ("Settings.GetSettingValue"));
   MK_CHECK (params_carry ("Settings.GetSettingValue", "\"setting\":\"a\""));
+
+  stub_kodi_set_response ("Settings.GetSettings", "\"not-an-object\"");
+  is_error = FALSE;
+  g_autoptr (JsonNode) p3 =
+    call_payload (tools, "settings_get", "{}", &is_error);
+  MK_CHECK (is_error);
+  if (p3 != NULL && JSON_NODE_HOLDS_OBJECT (p3))
+    MK_CHECK (strstr (json_object_get_string_member (json_node_get_object (p3),
+                                                      "error"),
+                      "malformed") != NULL);
 
   free_tools (tools, cfg, kodi);
 }

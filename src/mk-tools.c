@@ -5430,8 +5430,8 @@ handler_history (MkTools *self, const MkToolDef *def, JsonObject *args,
  * tool's successful result as `structuredContent`. Envelope members are typed
  * precisely; row/entry objects stay open (prop_array_obj()) because their
  * members vary per media type. Older protocol revisions simply ignore the
- * extra member. `rpc` declares none: it returns Kodi's raw result verbatim,
- * which need not even be an object.
+ * extra member. Every offered tool declares one; the `rpc` row keeps no
+ * schema or handler because no profile offers it.
  */
 
 /**
@@ -6045,7 +6045,8 @@ schema_settings_get (MkTools *self)
   schema_begin (b);
   prop_instance (b, self, FALSE);
   prop_typed (b, "id", "string",
-              "Setting id whose value to read. Omitted lists all settings.");
+              "Setting id whose value to read. Omitted lists all settings at "
+              "the expert level.");
   schema_end (b, NULL);
   return json_builder_get_root (b);
 }
@@ -6533,17 +6534,20 @@ handler_addons_list (MkTools     *self,
       JsonNode *anode = NULL;
       if (JSON_NODE_HOLDS_OBJECT (all))
         anode = json_object_get_member (json_node_get_object (all), "addons");
-      if (anode != NULL && JSON_NODE_HOLDS_ARRAY (anode))
+      if (anode == NULL || !JSON_NODE_HOLDS_ARRAY (anode))
         {
-          JsonArray *arr = json_node_get_array (anode);
-          for (guint i = 0; i < json_array_get_length (arr); i++)
-            {
-              JsonObject *e = json_array_get_object_element (arr, i);
-              if (e == NULL)
-                continue;
-              addons_row (b, e);
-              n++;
-            }
+          g_set_error (error, MK_TOOLS_ERROR, MK_TOOLS_ERROR_KODI_FAILED,
+                       "addons_list: Kodi returned no addons array");
+          return NULL;
+        }
+      JsonArray *arr = json_node_get_array (anode);
+      for (guint i = 0; i < json_array_get_length (arr); i++)
+        {
+          JsonObject *e = json_array_get_object_element (arr, i);
+          if (e == NULL)
+            continue;
+          addons_row (b, e);
+          n++;
         }
     }
 
@@ -6700,10 +6704,22 @@ handler_settings_get (MkTools     *self,
       return json_builder_get_root (b);
     }
 
+  g_autoptr (JsonBuilder) pb = json_builder_new ();
+  json_builder_begin_object (pb);
+  json_builder_set_member_name (pb, "level");
+  json_builder_add_string_value (pb, "expert");
+  json_builder_end_object (pb);
+  g_autoptr (JsonNode) params = json_builder_get_root (pb);
   g_autoptr (JsonNode) res =
-    mk_kodi_call (self->kodi, instance, "Settings.GetSettings", NULL, error);
+    mk_kodi_call (self->kodi, instance, "Settings.GetSettings", params, error);
   if (res == NULL)
     return NULL;
+  if (!JSON_NODE_HOLDS_OBJECT (res))
+    {
+      g_set_error (error, MK_TOOLS_ERROR, MK_TOOLS_ERROR_KODI_FAILED,
+                   "settings_get: Kodi returned a malformed response");
+      return NULL;
+    }
 
   JsonNode *snode =
     json_object_get_member (json_node_get_object (res), "settings");
@@ -7596,9 +7612,9 @@ static const MkToolDef mk_tool_defs[] = {
 
   { "settings_get",
     "Read Kodi settings: one setting's value by id (Settings.GetSettingValue), "
-    "or all settings (Settings.GetSettings) when id is omitted. Rows { "
-    "\"id\", \"value\", \"label\"?, \"type\"? }. Returns { \"total\", "
-    "\"settings\": [ … ] }.",
+    "or all settings at the expert level (Settings.GetSettings) when id is "
+    "omitted. Rows { \"id\", \"value\", \"label\"?, \"type\"? }. Returns "
+    "{ \"total\", \"settings\": [ … ] }.",
     schema_settings_get, handler_settings_get, NULL,
     out_schema_settings, MK_TOOL_PROFILE_ADMIN },
 
@@ -7614,10 +7630,6 @@ static const MkToolDef mk_tool_defs[] = {
     "hibernate/quit). Returns { \"action\" }.",
     schema_system_power, handler_system_power, NULL,
     out_schema_power, MK_TOOL_PROFILE_ADMIN },
-
-  /* ---- Escape hatch — the rpc row stays so a call reports a clean profile
-   *      error naming the tool. No profile offers it, so its schema and
-   *      handler are never reached and are NULL. ---- */
 
   /**
    * rpc (Escape hatch):
