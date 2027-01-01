@@ -19,6 +19,7 @@ struct _MkConfig
 {
   char       *default_name;          /* name of the default instance */
   GHashTable *instances;             /* char* name → MkInstance* (owned) */
+  MkProfile   profile;
 };
 
 /**
@@ -278,6 +279,20 @@ mk_config_instance_names (MkConfig *self)
   return g_list_sort (keys, (GCompareFunc) g_strcmp0);
 }
 
+MkProfile
+mk_config_get_profile (MkConfig *self)
+{
+  g_return_val_if_fail (self != NULL, MK_PROFILE_LIGHT);
+  return self->profile;
+}
+
+void
+mk_config_set_profile (MkConfig *self, MkProfile profile)
+{
+  g_return_if_fail (self != NULL);
+  self->profile = profile;
+}
+
 /* ---- parsing ------------------------------------------------------------- */
 
 /**
@@ -404,6 +419,27 @@ load_file (MkConfig *self, const char *path, GError **error)
 
 /* ---- environment overrides ----------------------------------------------- */
 
+static gboolean
+apply_profile_override (MkConfig *self, GError **error)
+{
+  const char *val = g_getenv (MK_CONFIG_PROFILE_ENV);
+  if (val == NULL)
+    return TRUE;
+  if (g_ascii_strcasecmp (val, "light") == 0)
+    self->profile = MK_PROFILE_LIGHT;
+  else if (g_ascii_strcasecmp (val, "admin") == 0)
+    self->profile = MK_PROFILE_ADMIN;
+  else
+    {
+      g_set_error (error, MK_CONFIG_ERROR, MK_CONFIG_ERROR_INVALID,
+                   "%s: invalid tool profile \"%s\" (expected \"light\" or "
+                   "\"admin\")",
+                   MK_CONFIG_PROFILE_ENV, val);
+      return FALSE;
+    }
+  return TRUE;
+}
+
 /**
  * curl_opts_insecure:
  * @opts: the value of KODI_CURL_OPTS, or NULL.
@@ -528,6 +564,9 @@ mk_config_load (const char *path, GError **error)
 {
   const char *resolved = path ? path : mk_config_default_path ();
   g_autoptr (MkConfig) self = mk_config_new ();
+
+  if (!apply_profile_override (self, error))
+    return NULL;
 
   if (g_file_test (resolved, G_FILE_TEST_EXISTS)
       && !load_file (self, resolved, error))

@@ -6,6 +6,8 @@
 
 #include "config.h"
 
+#include <string.h>
+
 #include "mk-tools.h"
 #include "mk-build-id.h"
 
@@ -16,6 +18,7 @@ struct _MkTools
   MkConfig  *config;  /* borrowed; must outlive the table */
   MkKodi    *kodi;    /* borrowed; must outlive the table */
   MkHistory *history; /* owned; the playback-history log */
+  MkProfile  profile;
 };
 
 G_DEFINE_QUARK (mk-tools-error-quark, mk_tools_error)
@@ -52,6 +55,7 @@ struct _MkToolDef
    * the result has no fixed shape (`rpc`). A tool that declares one also gets
    * its successful result mirrored as `structuredContent` (mk_tools_call()). */
   MkToolSchema  out_schema;
+  MkToolProfile profile;
 };
 
 /* ---- JSON Schema builders -------------------------------------------------
@@ -6085,6 +6089,798 @@ handler_notify (MkTools *self, const MkToolDef *def, JsonObject *args,
   return json_builder_get_root (r);
 }
 
+#define MK_JELLYFIN_ADDON "plugin.video.jellyfin"
+
+static gboolean
+is_hex32 (const char *s)
+{
+  if (s == NULL || strlen (s) != 32)
+    return FALSE;
+  for (size_t i = 0; i < 32; i++)
+    if (!g_ascii_isxdigit (s[i]))
+      return FALSE;
+  return TRUE;
+}
+
+static JsonNode *
+jellyfin_execute (MkTools     *self,
+                  const char  *instance,
+                  const char  *mode,
+                  const char  *library_id,
+                  GError     **error)
+{
+  g_autofree char *params_str = g_strdup_printf ("?mode=%s&id=%s", mode,
+                                                 library_id);
+  g_autoptr (JsonBuilder) b = json_builder_new ();
+  json_builder_begin_object (b);
+  json_builder_set_member_name (b, "addonid");
+  json_builder_add_string_value (b, MK_JELLYFIN_ADDON);
+  json_builder_set_member_name (b, "params");
+  json_builder_add_string_value (b, params_str);
+  json_builder_end_object (b);
+  g_autoptr (JsonNode) params = json_builder_get_root (b);
+  return mk_kodi_call (self->kodi, instance, "Addons.ExecuteAddon", params,
+                       error);
+}
+
+static JsonNode *
+schema_jellyfin_library (MkTools *self)
+{
+  g_autoptr (JsonBuilder) b = json_builder_new ();
+  schema_begin (b);
+  prop_instance (b, self, FALSE);
+  prop_typed (b, "library_id", "string",
+              "The 32-character hexadecimal Jellyfin library id this "
+              "operation targets. The server does no name lookup and holds "
+              "no Jellyfin credential.");
+  static const char *const required[] = { "library_id", NULL };
+  schema_end (b, required);
+  return json_builder_get_root (b);
+}
+
+static JsonNode *
+schema_library_remove_item (MkTools *self)
+{
+  g_autoptr (JsonBuilder) b = json_builder_new ();
+  schema_begin (b);
+  prop_instance (b, self, FALSE);
+  static const char *const kinds[] =
+    { "movie", "episode", "tvshow", "musicvideo", NULL };
+  prop_enum (b, "kind", kinds, "Library kind of the item to remove.");
+  prop_typed (b, "id", "integer",
+              "Kodi library id of the item (movieid/episodeid/tvshowid/"
+              "musicvideoid).");
+  static const char *const required[] = { "kind", "id", NULL };
+  schema_end (b, required);
+  return json_builder_get_root (b);
+}
+
+static JsonNode *
+schema_addons_list (MkTools *self)
+{
+  g_autoptr (JsonBuilder) b = json_builder_new ();
+  schema_begin (b);
+  prop_instance (b, self, FALSE);
+  prop_typed (b, "addonid", "string",
+              "Return the details of this one addon instead of listing all.");
+  prop_typed (b, "enabled", "boolean",
+              "When listing all addons, keep only those with this enabled "
+              "state.");
+  schema_end (b, NULL);
+  return json_builder_get_root (b);
+}
+
+static JsonNode *
+schema_addon_set_enabled (MkTools *self)
+{
+  g_autoptr (JsonBuilder) b = json_builder_new ();
+  schema_begin (b);
+  prop_instance (b, self, FALSE);
+  prop_typed (b, "addonid", "string", "The addon to enable or disable.");
+  prop_typed (b, "enabled", "boolean", "The new enabled state.");
+  static const char *const required[] = { "addonid", "enabled", NULL };
+  schema_end (b, required);
+  return json_builder_get_root (b);
+}
+
+static JsonNode *
+schema_addon_execute (MkTools *self)
+{
+  g_autoptr (JsonBuilder) b = json_builder_new ();
+  schema_begin (b);
+  prop_instance (b, self, FALSE);
+  prop_typed (b, "addonid", "string", "The addon to execute.");
+  prop_typed (b, "params", "string",
+              "Params string passed to the addon verbatim. Omit for an addon "
+              "that takes none.");
+  static const char *const required[] = { "addonid", NULL };
+  schema_end (b, required);
+  return json_builder_get_root (b);
+}
+
+static JsonNode *
+schema_settings_get (MkTools *self)
+{
+  g_autoptr (JsonBuilder) b = json_builder_new ();
+  schema_begin (b);
+  prop_instance (b, self, FALSE);
+  prop_typed (b, "id", "string",
+              "Setting id whose value to read. Omitted lists all settings.");
+  schema_end (b, NULL);
+  return json_builder_get_root (b);
+}
+
+static JsonNode *
+schema_settings_set (MkTools *self)
+{
+  g_autoptr (JsonBuilder) b = json_builder_new ();
+  schema_begin (b);
+  prop_instance (b, self, FALSE);
+  prop_typed (b, "id", "string", "The setting id to change.");
+  json_builder_set_member_name (b, "value");
+  json_builder_begin_object (b);
+  json_builder_set_member_name (b, "description");
+  json_builder_add_string_value (
+    b,
+    "The new value: boolean, integer, string, or any JSON value the setting "
+    "accepts.");
+  json_builder_end_object (b);
+  static const char *const required[] = { "id", "value", NULL };
+  schema_end (b, required);
+  return json_builder_get_root (b);
+}
+
+static JsonNode *
+schema_system_power (MkTools *self)
+{
+  g_autoptr (JsonBuilder) b = json_builder_new ();
+  schema_begin (b);
+  prop_instance (b, self, FALSE);
+  static const char *const actions[] =
+    { "reboot", "shutdown", "suspend", "hibernate", "quit", NULL };
+  prop_enum (b, "action", actions,
+             "Power action: reboot, shutdown, suspend, hibernate or quit "
+             "(Application.Quit).");
+  static const char *const required[] = { "action", NULL };
+  schema_end (b, required);
+  return json_builder_get_root (b);
+}
+
+static JsonNode *
+out_schema_library_maintenance (MkTools *self)
+{
+  (void) self;
+  g_autoptr (JsonBuilder) b = json_builder_new ();
+  schema_begin (b);
+  prop_typed (b, "video", "boolean",
+              "Always true: the video library operation was issued.");
+  prop_typed (b, "audio", "boolean",
+              "Always true: the audio library operation was issued.");
+  static const char *const required[] = { "video", "audio", NULL };
+  schema_end (b, required);
+  return json_builder_get_root (b);
+}
+
+static JsonNode *
+out_schema_jellyfin_mode (MkTools *self)
+{
+  (void) self;
+  g_autoptr (JsonBuilder) b = json_builder_new ();
+  schema_begin (b);
+  prop_typed (b, "library_id", "string",
+              "The Jellyfin library id the addon was run against.");
+  prop_typed (b, "mode", "string", "The addon mode that was executed.");
+  static const char *const required[] = { "library_id", "mode", NULL };
+  schema_end (b, required);
+  return json_builder_get_root (b);
+}
+
+static JsonNode *
+out_schema_jellyfin_sync (MkTools *self)
+{
+  (void) self;
+  g_autoptr (JsonBuilder) b = json_builder_new ();
+  schema_begin (b);
+  prop_typed (b, "library_id", "string",
+              "The Jellyfin library id the addon was run against.");
+  json_builder_set_member_name (b, "modes");
+  json_builder_begin_object (b);
+  json_builder_set_member_name (b, "type");
+  json_builder_add_string_value (b, "array");
+  json_builder_set_member_name (b, "description");
+  json_builder_add_string_value (
+    b, "The addon modes that were executed, in order.");
+  json_builder_set_member_name (b, "items");
+  json_builder_begin_object (b);
+  json_builder_set_member_name (b, "type");
+  json_builder_add_string_value (b, "string");
+  json_builder_end_object (b);
+  json_builder_end_object (b);
+  static const char *const required[] = { "library_id", "modes", NULL };
+  schema_end (b, required);
+  return json_builder_get_root (b);
+}
+
+static JsonNode *
+out_schema_remove_item (MkTools *self)
+{
+  (void) self;
+  g_autoptr (JsonBuilder) b = json_builder_new ();
+  schema_begin (b);
+  prop_typed (b, "kind", "string", "The library kind that was removed.");
+  prop_typed (b, "id", "integer", "The Kodi library id that was removed.");
+  static const char *const required[] = { "kind", "id", NULL };
+  schema_end (b, required);
+  return json_builder_get_root (b);
+}
+
+static JsonNode *
+out_schema_addons_list (MkTools *self)
+{
+  (void) self;
+  g_autoptr (JsonBuilder) b = json_builder_new ();
+  schema_begin (b);
+  prop_typed (b, "total", "integer", "Number of addon rows returned.");
+  prop_array_obj (b, "addons",
+                  "Addon row: addonid, name, enabled, version and, for a "
+                  "details lookup, description/author/summary/broken/path.",
+                  "The addon rows.");
+  static const char *const required[] = { "total", "addons", NULL };
+  schema_end (b, required);
+  return json_builder_get_root (b);
+}
+
+static JsonNode *
+out_schema_addon_enabled (MkTools *self)
+{
+  (void) self;
+  g_autoptr (JsonBuilder) b = json_builder_new ();
+  schema_begin (b);
+  prop_typed (b, "addonid", "string", "The addon whose state was changed.");
+  prop_typed (b, "enabled", "boolean", "The new enabled state.");
+  static const char *const required[] = { "addonid", "enabled", NULL };
+  schema_end (b, required);
+  return json_builder_get_root (b);
+}
+
+static JsonNode *
+out_schema_addon_execute (MkTools *self)
+{
+  (void) self;
+  g_autoptr (JsonBuilder) b = json_builder_new ();
+  schema_begin (b);
+  prop_typed (b, "addonid", "string", "The addon that was executed.");
+  prop_typed (b, "result", "object", "Kodi's raw reply to the execution.");
+  static const char *const required[] = { "addonid", "result", NULL };
+  schema_end (b, required);
+  return json_builder_get_root (b);
+}
+
+static JsonNode *
+out_schema_settings (MkTools *self)
+{
+  (void) self;
+  g_autoptr (JsonBuilder) b = json_builder_new ();
+  schema_begin (b);
+  prop_typed (b, "total", "integer", "Number of setting rows returned.");
+  prop_array_obj (b, "settings",
+                  "Setting row: id, value and, when Kodi reports them, "
+                  "label/type.",
+                  "The setting rows.");
+  static const char *const required[] = { "total", "settings", NULL };
+  schema_end (b, required);
+  return json_builder_get_root (b);
+}
+
+static JsonNode *
+out_schema_setting_set (MkTools *self)
+{
+  (void) self;
+  g_autoptr (JsonBuilder) b = json_builder_new ();
+  schema_begin (b);
+  prop_typed (b, "id", "string", "The setting that was changed.");
+  json_builder_set_member_name (b, "value");
+  json_builder_begin_object (b);
+  json_builder_set_member_name (b, "description");
+  json_builder_add_string_value (
+    b, "The value that was written, echoed back unchanged.");
+  json_builder_end_object (b);
+  static const char *const required[] = { "id", "value", NULL };
+  schema_end (b, required);
+  return json_builder_get_root (b);
+}
+
+static JsonNode *
+out_schema_power (MkTools *self)
+{
+  (void) self;
+  g_autoptr (JsonBuilder) b = json_builder_new ();
+  schema_begin (b);
+  prop_typed (b, "action", "string", "The power action that was sent.");
+  static const char *const required[] = { "action", NULL };
+  schema_end (b, required);
+  return json_builder_get_root (b);
+}
+
+static JsonNode *
+handler_library_maintenance (MkTools     *self,
+                             const MkToolDef *def,
+                             JsonObject      *args,
+                             GError         **error)
+{
+  const char *instance = arg_instance (args);
+  const char *verb =
+    g_strcmp0 (def->action, "clean") == 0 ? "Clean" : "Scan";
+  g_autofree char *vmethod = g_strdup_printf ("VideoLibrary.%s", verb);
+  g_autoptr (JsonNode) v =
+    mk_kodi_call (self->kodi, instance, vmethod, NULL, error);
+  if (v == NULL)
+    return NULL;
+  g_autofree char *amethod = g_strdup_printf ("AudioLibrary.%s", verb);
+  g_autoptr (JsonNode) a =
+    mk_kodi_call (self->kodi, instance, amethod, NULL, error);
+  if (a == NULL)
+    return NULL;
+  g_autoptr (JsonBuilder) b = json_builder_new ();
+  json_builder_begin_object (b);
+  json_builder_set_member_name (b, "video");
+  json_builder_add_boolean_value (b, TRUE);
+  json_builder_set_member_name (b, "audio");
+  json_builder_add_boolean_value (b, TRUE);
+  json_builder_end_object (b);
+  return json_builder_get_root (b);
+}
+
+static JsonNode *
+handler_jellyfin_library_sync (MkTools     *self,
+                               const MkToolDef *def,
+                               JsonObject      *args,
+                               GError         **error)
+{
+  (void) def;
+  const char *instance = arg_instance (args);
+  const char *library_id = arg_str (args, "library_id", NULL);
+  if (!is_hex32 (library_id))
+    {
+      g_set_error (error, MK_TOOLS_ERROR, MK_TOOLS_ERROR_INVALID_ARGS,
+                   "jellyfin_library_sync: \"library_id\" must be the "
+                   "32-character hexadecimal Jellyfin library id");
+      return NULL;
+    }
+  static const char *const modes[] = { "synclib", "updatelib", NULL };
+  for (gsize i = 0; modes[i] != NULL; i++)
+    {
+      g_autoptr (JsonNode) r =
+        jellyfin_execute (self, instance, modes[i], library_id, error);
+      if (r == NULL)
+        return NULL;
+    }
+  g_autoptr (JsonBuilder) b = json_builder_new ();
+  json_builder_begin_object (b);
+  json_builder_set_member_name (b, "library_id");
+  json_builder_add_string_value (b, library_id);
+  json_builder_set_member_name (b, "modes");
+  json_builder_begin_array (b);
+  for (gsize i = 0; modes[i] != NULL; i++)
+    json_builder_add_string_value (b, modes[i]);
+  json_builder_end_array (b);
+  json_builder_end_object (b);
+  return json_builder_get_root (b);
+}
+
+static JsonNode *
+handler_jellyfin_library (MkTools     *self,
+                          const MkToolDef *def,
+                          JsonObject      *args,
+                          GError         **error)
+{
+  const char *instance = arg_instance (args);
+  const char *library_id = arg_str (args, "library_id", NULL);
+  if (!is_hex32 (library_id))
+    {
+      g_set_error (error, MK_TOOLS_ERROR, MK_TOOLS_ERROR_INVALID_ARGS,
+                   "%s: \"library_id\" must be the 32-character hexadecimal "
+                   "Jellyfin library id", def->name);
+      return NULL;
+    }
+  g_autoptr (JsonNode) r =
+    jellyfin_execute (self, instance, def->action, library_id, error);
+  if (r == NULL)
+    return NULL;
+  g_autoptr (JsonBuilder) b = json_builder_new ();
+  json_builder_begin_object (b);
+  json_builder_set_member_name (b, "library_id");
+  json_builder_add_string_value (b, library_id);
+  json_builder_set_member_name (b, "mode");
+  json_builder_add_string_value (b, def->action);
+  json_builder_end_object (b);
+  return json_builder_get_root (b);
+}
+
+static JsonNode *
+handler_library_remove_item (MkTools     *self,
+                             const MkToolDef *def,
+                             JsonObject      *args,
+                             GError         **error)
+{
+  (void) def;
+  const char *instance = arg_instance (args);
+  const char *kind = arg_str (args, "kind", NULL);
+  const char *method = NULL;
+  const char *idkey = NULL;
+  if (g_strcmp0 (kind, "movie") == 0)
+    {
+      method = "VideoLibrary.RemoveMovie";
+      idkey = "movieid";
+    }
+  else if (g_strcmp0 (kind, "episode") == 0)
+    {
+      method = "VideoLibrary.RemoveEpisode";
+      idkey = "episodeid";
+    }
+  else if (g_strcmp0 (kind, "tvshow") == 0)
+    {
+      method = "VideoLibrary.RemoveTVShow";
+      idkey = "tvshowid";
+    }
+  else if (g_strcmp0 (kind, "musicvideo") == 0)
+    {
+      method = "VideoLibrary.RemoveMusicVideo";
+      idkey = "musicvideoid";
+    }
+  if (method == NULL)
+    {
+      g_set_error (error, MK_TOOLS_ERROR, MK_TOOLS_ERROR_INVALID_ARGS,
+                   "library_remove_item: \"kind\" must be one of movie, "
+                   "episode, tvshow, musicvideo");
+      return NULL;
+    }
+  gint64 id = 0;
+  if (!arg_int (args, "id", &id))
+    {
+      g_set_error (error, MK_TOOLS_ERROR, MK_TOOLS_ERROR_INVALID_ARGS,
+                   "library_remove_item: \"id\" is required");
+      return NULL;
+    }
+  g_autoptr (JsonBuilder) b = json_builder_new ();
+  json_builder_begin_object (b);
+  json_builder_set_member_name (b, idkey);
+  json_builder_add_int_value (b, id);
+  json_builder_end_object (b);
+  g_autoptr (JsonNode) params = json_builder_get_root (b);
+  g_autoptr (JsonNode) r =
+    mk_kodi_call (self->kodi, instance, method, params, error);
+  if (r == NULL)
+    return NULL;
+  g_autoptr (JsonBuilder) out = json_builder_new ();
+  json_builder_begin_object (out);
+  json_builder_set_member_name (out, "kind");
+  json_builder_add_string_value (out, kind);
+  json_builder_set_member_name (out, "id");
+  json_builder_add_int_value (out, id);
+  json_builder_end_object (out);
+  return json_builder_get_root (out);
+}
+
+static void
+addons_row (JsonBuilder *b, JsonObject *src)
+{
+  static const char *const fields[] = {
+    "addonid", "name", "enabled", "version", "description", "author",
+    "summary", "broken", "path", NULL
+  };
+  json_builder_begin_object (b);
+  for (gsize i = 0; fields[i] != NULL; i++)
+    copy_member (b, src, fields[i]);
+  json_builder_end_object (b);
+}
+
+static JsonNode *
+handler_addons_list (MkTools     *self,
+                     const MkToolDef *def,
+                     JsonObject      *args,
+                     GError         **error)
+{
+  (void) def;
+  const char *instance = arg_instance (args);
+  const char *addonid = arg_str (args, "addonid", NULL);
+
+  g_autoptr (JsonBuilder) b = json_builder_new ();
+  json_builder_begin_object (b);
+  json_builder_set_member_name (b, "addons");
+  json_builder_begin_array (b);
+  guint n = 0;
+
+  if (addonid != NULL && addonid[0] != '\0')
+    {
+      g_autoptr (JsonBuilder) pb = json_builder_new ();
+      json_builder_begin_object (pb);
+      json_builder_set_member_name (pb, "addonid");
+      json_builder_add_string_value (pb, addonid);
+      json_builder_end_object (pb);
+      g_autoptr (JsonNode) params = json_builder_get_root (pb);
+      g_autoptr (JsonNode) det =
+        mk_kodi_call (self->kodi, instance, "Addons.GetAddonDetails", params,
+                      error);
+      if (det == NULL)
+        return NULL;
+      addons_row (b, json_node_get_object (det));
+      n = 1;
+    }
+  else
+    {
+      g_autoptr (JsonNode) all =
+        mk_kodi_call (self->kodi, instance, "Addons.GetAddons", NULL, error);
+      if (all == NULL)
+        return NULL;
+      JsonNode *anode =
+        json_object_get_member (json_node_get_object (all), "addons");
+      if (anode != NULL && JSON_NODE_HOLDS_ARRAY (anode))
+        {
+          JsonArray *arr = json_node_get_array (anode);
+          gboolean have_enabled =
+            args != NULL && json_object_has_member (args, "enabled");
+          gboolean want = arg_bool (args, "enabled");
+          for (guint i = 0; i < json_array_get_length (arr); i++)
+            {
+              JsonObject *e = json_array_get_object_element (arr, i);
+              if (e == NULL)
+                continue;
+              if (have_enabled &&
+                  json_object_get_boolean_member_with_default (e, "enabled",
+                                                               FALSE) != want)
+                continue;
+              addons_row (b, e);
+              n++;
+            }
+        }
+    }
+
+  json_builder_end_array (b);
+  json_builder_set_member_name (b, "total");
+  json_builder_add_int_value (b, (gint64) n);
+  json_builder_end_object (b);
+  return json_builder_get_root (b);
+}
+
+static JsonNode *
+handler_addon_set_enabled (MkTools     *self,
+                           const MkToolDef *def,
+                           JsonObject      *args,
+                           GError         **error)
+{
+  (void) def;
+  const char *instance = arg_instance (args);
+  const char *addonid = arg_str (args, "addonid", NULL);
+  if (addonid == NULL || addonid[0] == '\0')
+    {
+      g_set_error (error, MK_TOOLS_ERROR, MK_TOOLS_ERROR_INVALID_ARGS,
+                   "addon_set_enabled: \"addonid\" is required");
+      return NULL;
+    }
+  if (args == NULL || !json_object_has_member (args, "enabled"))
+    {
+      g_set_error (error, MK_TOOLS_ERROR, MK_TOOLS_ERROR_INVALID_ARGS,
+                   "addon_set_enabled: \"enabled\" is required");
+      return NULL;
+    }
+  gboolean enabled = json_object_get_boolean_member (args, "enabled");
+  g_autoptr (JsonBuilder) b = json_builder_new ();
+  json_builder_begin_object (b);
+  json_builder_set_member_name (b, "addonid");
+  json_builder_add_string_value (b, addonid);
+  json_builder_set_member_name (b, "enabled");
+  json_builder_add_boolean_value (b, enabled);
+  json_builder_end_object (b);
+  g_autoptr (JsonNode) params = json_builder_get_root (b);
+  g_autoptr (JsonNode) r =
+    mk_kodi_call (self->kodi, instance, "Addons.SetAddonEnabled", params,
+                  error);
+  if (r == NULL)
+    return NULL;
+  g_autoptr (JsonBuilder) out = json_builder_new ();
+  json_builder_begin_object (out);
+  json_builder_set_member_name (out, "addonid");
+  json_builder_add_string_value (out, addonid);
+  json_builder_set_member_name (out, "enabled");
+  json_builder_add_boolean_value (out, enabled);
+  json_builder_end_object (out);
+  return json_builder_get_root (out);
+}
+
+static JsonNode *
+handler_addon_execute (MkTools     *self,
+                       const MkToolDef *def,
+                       JsonObject      *args,
+                       GError         **error)
+{
+  (void) def;
+  const char *instance = arg_instance (args);
+  const char *addonid = arg_str (args, "addonid", NULL);
+  if (addonid == NULL || addonid[0] == '\0')
+    {
+      g_set_error (error, MK_TOOLS_ERROR, MK_TOOLS_ERROR_INVALID_ARGS,
+                   "addon_execute: \"addonid\" is required");
+      return NULL;
+    }
+  const char *params_str = arg_str (args, "params", NULL);
+  g_autoptr (JsonBuilder) b = json_builder_new ();
+  json_builder_begin_object (b);
+  json_builder_set_member_name (b, "addonid");
+  json_builder_add_string_value (b, addonid);
+  if (params_str != NULL)
+    {
+      json_builder_set_member_name (b, "params");
+      json_builder_add_string_value (b, params_str);
+    }
+  json_builder_end_object (b);
+  g_autoptr (JsonNode) params = json_builder_get_root (b);
+  g_autoptr (JsonNode) r =
+    mk_kodi_call (self->kodi, instance, "Addons.ExecuteAddon", params, error);
+  if (r == NULL)
+    return NULL;
+  g_autoptr (JsonBuilder) out = json_builder_new ();
+  json_builder_begin_object (out);
+  json_builder_set_member_name (out, "addonid");
+  json_builder_add_string_value (out, addonid);
+  json_builder_set_member_name (out, "result");
+  json_builder_add_value (out, json_node_ref (r));
+  json_builder_end_object (out);
+  return json_builder_get_root (out);
+}
+
+static void
+settings_row (JsonBuilder *b, JsonObject *src)
+{
+  json_builder_begin_object (b);
+  copy_member (b, src, "id");
+  copy_member (b, src, "value");
+  copy_member (b, src, "label");
+  copy_member (b, src, "type");
+  json_builder_end_object (b);
+}
+
+static JsonNode *
+handler_settings_get (MkTools     *self,
+                      const MkToolDef *def,
+                      JsonObject      *args,
+                      GError         **error)
+{
+  (void) def;
+  const char *instance = arg_instance (args);
+  const char *id = arg_str (args, "id", NULL);
+  gboolean single = id != NULL && id[0] != '\0';
+
+  g_autoptr (JsonNode) res = NULL;
+  if (single)
+    {
+      g_autoptr (JsonBuilder) pb = json_builder_new ();
+      json_builder_begin_object (pb);
+      json_builder_set_member_name (pb, "setting");
+      json_builder_add_string_value (pb, id);
+      json_builder_end_object (pb);
+      g_autoptr (JsonNode) params = json_builder_get_root (pb);
+      res = mk_kodi_call (self->kodi, instance, "Settings.GetSettingValue",
+                          params, error);
+    }
+  else
+    res = mk_kodi_call (self->kodi, instance, "Settings.GetSettings", NULL,
+                        error);
+  if (res == NULL)
+    return NULL;
+
+  JsonNode *snode =
+    json_object_get_member (json_node_get_object (res), "settings");
+  g_autoptr (JsonBuilder) b = json_builder_new ();
+  json_builder_begin_object (b);
+  json_builder_set_member_name (b, "settings");
+  json_builder_begin_array (b);
+  guint n = 0;
+  if (snode != NULL && JSON_NODE_HOLDS_ARRAY (snode))
+    {
+      JsonArray *arr = json_node_get_array (snode);
+      for (guint i = 0; i < json_array_get_length (arr); i++)
+        {
+          JsonObject *e = json_array_get_object_element (arr, i);
+          if (e == NULL)
+            continue;
+          if (single && i > 0)
+            break;
+          settings_row (b, e);
+          n++;
+        }
+    }
+  json_builder_end_array (b);
+  json_builder_set_member_name (b, "total");
+  json_builder_add_int_value (b, (gint64) n);
+  json_builder_end_object (b);
+  return json_builder_get_root (b);
+}
+
+static JsonNode *
+handler_settings_set (MkTools     *self,
+                      const MkToolDef *def,
+                      JsonObject      *args,
+                      GError         **error)
+{
+  (void) def;
+  const char *instance = arg_instance (args);
+  const char *id = arg_str (args, "id", NULL);
+  if (id == NULL || id[0] == '\0')
+    {
+      g_set_error (error, MK_TOOLS_ERROR, MK_TOOLS_ERROR_INVALID_ARGS,
+                   "settings_set: \"id\" is required");
+      return NULL;
+    }
+  if (args == NULL || !json_object_has_member (args, "value"))
+    {
+      g_set_error (error, MK_TOOLS_ERROR, MK_TOOLS_ERROR_INVALID_ARGS,
+                   "settings_set: \"value\" is required");
+      return NULL;
+    }
+  JsonNode *value = json_object_get_member (args, "value");
+  g_autoptr (JsonBuilder) b = json_builder_new ();
+  json_builder_begin_object (b);
+  json_builder_set_member_name (b, "setting");
+  json_builder_add_string_value (b, id);
+  json_builder_set_member_name (b, "value");
+  json_builder_add_value (b, json_node_ref (value));
+  json_builder_end_object (b);
+  g_autoptr (JsonNode) params = json_builder_get_root (b);
+  g_autoptr (JsonNode) r =
+    mk_kodi_call (self->kodi, instance, "Settings.SetSettingValue", params,
+                  error);
+  if (r == NULL)
+    return NULL;
+  g_autoptr (JsonBuilder) out = json_builder_new ();
+  json_builder_begin_object (out);
+  json_builder_set_member_name (out, "id");
+  json_builder_add_string_value (out, id);
+  json_builder_set_member_name (out, "value");
+  json_builder_add_value (out, json_node_ref (value));
+  json_builder_end_object (out);
+  return json_builder_get_root (out);
+}
+
+static JsonNode *
+handler_system_power (MkTools     *self,
+                      const MkToolDef *def,
+                      JsonObject      *args,
+                      GError         **error)
+{
+  (void) def;
+  const char *instance = arg_instance (args);
+  const char *action = arg_str (args, "action", NULL);
+  const char *method = NULL;
+  if (g_strcmp0 (action, "reboot") == 0)
+    method = "System.Reboot";
+  else if (g_strcmp0 (action, "shutdown") == 0)
+    method = "System.Shutdown";
+  else if (g_strcmp0 (action, "suspend") == 0)
+    method = "System.Suspend";
+  else if (g_strcmp0 (action, "hibernate") == 0)
+    method = "System.Hibernate";
+  else if (g_strcmp0 (action, "quit") == 0)
+    method = "Application.Quit";
+  if (method == NULL)
+    {
+      g_set_error (error, MK_TOOLS_ERROR, MK_TOOLS_ERROR_INVALID_ARGS,
+                   "system_power: \"action\" must be one of reboot, shutdown, "
+                   "suspend, hibernate, quit");
+      return NULL;
+    }
+  g_autoptr (JsonNode) r =
+    mk_kodi_call (self->kodi, instance, method, NULL, error);
+  if (r == NULL)
+    return NULL;
+  g_autoptr (JsonBuilder) b = json_builder_new ();
+  json_builder_begin_object (b);
+  json_builder_set_member_name (b, "action");
+  json_builder_add_string_value (b, action);
+  json_builder_end_object (b);
+  return json_builder_get_root (b);
+}
+
 /* ---- The tool table -------------------------------------------------------
  *
  * The tools are grouped by tool kind — Buttons, Knobs, config, search,
@@ -6123,7 +6919,8 @@ static const MkToolDef mk_tool_defs[] = {
             "snapshot { \"state\", \"type\", \"time\", \"totaltime\", "
             "\"progress\", \"nowplaying\": { \"media\", \"id\", \"title\", "
             "\"artist\", … } }.",
-    schema_instance_only, handler_button, "play", out_schema_snapshot },
+    schema_instance_only, handler_button, "play", out_schema_snapshot,
+    MK_TOOL_PROFILE_LIGHT },
 
   /**
    * pause (Button):
@@ -6143,7 +6940,8 @@ static const MkToolDef mk_tool_defs[] = {
              "target instance. Returns the player-state snapshot { \"state\", "
              "\"type\", \"time\", \"totaltime\", \"progress\", \"nowplaying\": "
              "{ \"media\", \"id\", \"title\", \"artist\", … } }.",
-    schema_instance_only, handler_button, "pause", out_schema_snapshot },
+    schema_instance_only, handler_button, "pause", out_schema_snapshot,
+    MK_TOOL_PROFILE_LIGHT },
 
   /**
    * stop (Button):
@@ -6169,7 +6967,8 @@ static const MkToolDef mk_tool_defs[] = {
             "target instance and clear the playlist it was playing, so no "
             "queued items linger. Returns the player-state snapshot — "
             "{ \"state\": \"stopped\" } after a successful stop.",
-    schema_instance_only, handler_stop, "stop", out_schema_snapshot },
+    schema_instance_only, handler_stop, "stop", out_schema_snapshot,
+    MK_TOOL_PROFILE_LIGHT },
 
   /**
    * skipnext (Button):
@@ -6193,7 +6992,8 @@ static const MkToolDef mk_tool_defs[] = {
                 "snapshot { \"state\", \"type\", \"time\", \"totaltime\", "
                 "\"progress\", \"nowplaying\": { \"media\", \"id\", \"title\", "
                 "\"artist\", … } }.",
-    schema_instance_only, handler_button, "skipnext", out_schema_snapshot },
+    schema_instance_only, handler_button, "skipnext", out_schema_snapshot,
+    MK_TOOL_PROFILE_LIGHT },
 
   /**
    * skipprevious (Button):
@@ -6218,7 +7018,8 @@ static const MkToolDef mk_tool_defs[] = {
                     "{ \"state\", \"type\", \"time\", \"totaltime\", "
                     "\"progress\", \"nowplaying\": { \"media\", \"id\", \"title\", "
                     "\"artist\", … } }.",
-    schema_instance_only, handler_button, "skipprevious", out_schema_snapshot },
+    schema_instance_only, handler_button, "skipprevious", out_schema_snapshot,
+    MK_TOOL_PROFILE_LIGHT },
 
   /**
    * mute (Button):
@@ -6236,7 +7037,8 @@ static const MkToolDef mk_tool_defs[] = {
    */
   { "mute", "Mute the target instance's audio output. Returns { \"muted\", "
             "\"volume\" }.",
-    schema_instance_only, handler_mute, "true", out_schema_audio },
+    schema_instance_only, handler_mute, "true", out_schema_audio,
+    MK_TOOL_PROFILE_LIGHT },
 
   /**
    * unmute (Button):
@@ -6254,7 +7056,8 @@ static const MkToolDef mk_tool_defs[] = {
    */
   { "unmute", "Unmute the target instance's audio output. Returns "
               "{ \"muted\", \"volume\" }.",
-    schema_instance_only, handler_mute, "false", out_schema_audio },
+    schema_instance_only, handler_mute, "false", out_schema_audio,
+    MK_TOOL_PROFILE_LIGHT },
 
   /* ---- Knobs — adjust a scalar relative to its live value. ---- */
 
@@ -6280,7 +7083,8 @@ static const MkToolDef mk_tool_defs[] = {
   { "volume", "Adjust the target instance's volume by a relative step (in "
               "percentage points); step 0 or omitted just reports the current "
               "volume. Returns { \"muted\", \"volume\", \"min\", \"max\" }.",
-    schema_volume, handler_volume, NULL, out_schema_volume },
+    schema_volume, handler_volume, NULL, out_schema_volume,
+    MK_TOOL_PROFILE_LIGHT },
 
   /**
    * nowplaying (Button):
@@ -6306,7 +7110,8 @@ static const MkToolDef mk_tool_defs[] = {
                   "\"subtitle\" (audio/subtitle for video: count + current "
                   "track), \"nowplaying\": { \"media\", \"id\", \"title\", "
                   "\"artist\", … } }; { \"state\": \"stopped\" } when idle.",
-    schema_instance_only, handler_noop, NULL, out_schema_snapshot },
+    schema_instance_only, handler_noop, NULL, out_schema_snapshot,
+    MK_TOOL_PROFILE_LIGHT },
 
   /* ---- Config tools — read/write the server's own instance config.
    *      These make no Kodi call. ---- */
@@ -6339,7 +7144,8 @@ static const MkToolDef mk_tool_defs[] = {
                  "\"instances\": [ { \"key\", \"host\", \"scheme\", "
                  "\"insecure\", \"has_auth\", \"allow_rpc\", … } ], "
                  "\"build\" }; build is this server's build ID.",
-    schema_instances, handler_instances, NULL, out_schema_instances },
+    schema_instances, handler_instances, NULL, out_schema_instances,
+    MK_TOOL_PROFILE_ADMIN },
 
   /* ---- Search tools — resolve the library by name down to playable leaf
    *      files; no Kodi state change. ---- */
@@ -6397,7 +7203,8 @@ static const MkToolDef mk_tool_defs[] = {
                    "{ \"type\", \"total\", \"returned\", \"offset\", "
                    "\"truncated\", \"rows\": [ { \"file\", \"<media>id\", "
                    "\"label\", \"title\", … } ] }.",
-    schema_search, handler_search, NULL, out_schema_search },
+    schema_search, handler_search, NULL, out_schema_search,
+    MK_TOOL_PROFILE_LIGHT },
 
   /**
    * contributors (Search tool):
@@ -6445,7 +7252,8 @@ static const MkToolDef mk_tool_defs[] = {
                     "hits — feed the exact name back into `searchmedia` to "
                     "drill. Returns { \"total\", \"returned\", \"offset\", "
                     "\"truncated\", \"rows\" }.",
-    schema_contributors, handler_contributors, NULL, out_schema_contributors },
+    schema_contributors, handler_contributors, NULL, out_schema_contributors,
+    MK_TOOL_PROFILE_LIGHT },
 
   /* ---- Playback tools — open content on a player. ---- */
 
@@ -6483,7 +7291,8 @@ static const MkToolDef mk_tool_defs[] = {
                 "player-state snapshot { \"state\", \"type\", \"time\", "
                 "\"totaltime\", \"progress\", \"nowplaying\": { \"media\", "
                 "\"id\", \"title\", \"artist\", … } }.",
-    schema_playfile, handler_playfile, NULL, out_schema_snapshot },
+    schema_playfile, handler_playfile, NULL, out_schema_snapshot,
+    MK_TOOL_PROFILE_LIGHT },
 
   /**
    * queue (Playback tool):
@@ -6523,7 +7332,8 @@ static const MkToolDef mk_tool_defs[] = {
              "file is missing from disk (stale library entry) is refused. "
              "Returns the player-state snapshot, unchanged by the add — the "
              "current item keeps playing.",
-    schema_queue, handler_queue, NULL, out_schema_snapshot },
+    schema_queue, handler_queue, NULL, out_schema_snapshot,
+    MK_TOOL_PROFILE_LIGHT },
 
   /**
    * getplaylist (Playback tool):
@@ -6555,7 +7365,8 @@ static const MkToolDef mk_tool_defs[] = {
                    "the now-playing item. An empty queue is an empty list. "
                    "Returns { \"type\"?, \"total\", \"position\"?, \"items\": "
                    "[ { \"<type>id\", \"file\", \"label\", \"type\" } ] }.",
-    schema_getplaylist, handler_getplaylist, NULL, out_schema_getplaylist },
+    schema_getplaylist, handler_getplaylist, NULL, out_schema_getplaylist,
+    MK_TOOL_PROFILE_LIGHT },
 
   /**
    * dropplaylists (Playback tool):
@@ -6584,7 +7395,8 @@ static const MkToolDef mk_tool_defs[] = {
                      "with getplaylist first if the content matters. Returns "
                      "the player-state snapshot — whatever was playing still "
                      "is, with nothing queued behind it.",
-    schema_instance_only, handler_dropplaylists, NULL, out_schema_snapshot },
+    schema_instance_only, handler_dropplaylists, NULL, out_schema_snapshot,
+    MK_TOOL_PROFILE_LIGHT },
 
   /* ---- History tool — read back the local playback log; no Kodi call. ---- */
 
@@ -6644,7 +7456,8 @@ static const MkToolDef mk_tool_defs[] = {
               "or any image path/URL) and display time in milliseconds. "
               "Doesn't touch playback. Returns { \"shown\", \"title\", "
               "\"message\", \"displaytime\", \"image\"? }.",
-    schema_notify, handler_notify, NULL, out_schema_notify },
+    schema_notify, handler_notify, NULL, out_schema_notify,
+    MK_TOOL_PROFILE_LIGHT },
 
   { "history", "List recently played items from the local playback log. Filter "
                "with an ISO-8601 window (since/until), media/kind/artist, a "
@@ -6655,7 +7468,8 @@ static const MkToolDef mk_tool_defs[] = {
                "\"returned\", \"offset\", \"truncated\", \"entries\": [ "
                "{ \"at\", \"instance\", \"kind\", \"media\", \"title\", "
                "\"artist\", … } ] }.",
-    schema_history, handler_history, NULL, out_schema_history },
+    schema_history, handler_history, NULL, out_schema_history,
+    MK_TOOL_PROFILE_LIGHT },
 
   /**
    * audio_and_subtitle_info (read-only):
@@ -6692,7 +7506,7 @@ static const MkToolDef mk_tool_defs[] = {
     "back as empty arrays; \"index\" maps to the audio/subtitle setters for "
     "embedded streams.",
     schema_audio_and_subtitle_info, handler_audio_and_subtitle_info, NULL,
-    out_schema_audio_and_subtitle_info },
+    out_schema_audio_and_subtitle_info, MK_TOOL_PROFILE_LIGHT },
 
   /**
    * set_audio_and_subtitle (during-playback setter):
@@ -6725,7 +7539,7 @@ static const MkToolDef mk_tool_defs[] = {
     "audio_and_subtitle_info. Omit an argument to leave that stream unchanged; "
     "give at least one. Returns the player-state snapshot.",
     schema_set_audio_and_subtitle, handler_set_audio_and_subtitle, NULL,
-    out_schema_snapshot },
+    out_schema_snapshot, MK_TOOL_PROFILE_LIGHT },
 
   /**
    * playfile_with_audio_and_subtitle (when-starting setter):
@@ -6760,7 +7574,102 @@ static const MkToolDef mk_tool_defs[] = {
     "from audio_and_subtitle_info. Give at least one of audio/subtitle (else use "
     "playfile). Video only. Returns the player-state snapshot.",
     schema_playfile_with_audio_and_subtitle,
-    handler_playfile_with_audio_and_subtitle, NULL, out_schema_snapshot },
+    handler_playfile_with_audio_and_subtitle, NULL, out_schema_snapshot,
+    MK_TOOL_PROFILE_LIGHT },
+
+  { "library_scan",
+    "Scan the video and audio libraries for new items: VideoLibrary.Scan and "
+    "AudioLibrary.Scan in one call. Returns { \"video\": true, \"audio\": "
+    "true }.",
+    schema_instance_only, handler_library_maintenance, "scan",
+    out_schema_library_maintenance, MK_TOOL_PROFILE_LIGHT },
+
+  { "jellyfin_library_sync",
+    "Sync one Jellyfin library into Kodi: Addons.ExecuteAddon on "
+    "plugin.video.jellyfin with mode synclib then mode updatelib, taking the "
+    "32-hex Jellyfin library id. The server does no name lookup and holds no "
+    "Jellyfin credential. Returns { \"library_id\", \"modes\": "
+    "[\"synclib\", \"updatelib\"] }.",
+    schema_jellyfin_library, handler_jellyfin_library_sync, NULL,
+    out_schema_jellyfin_sync, MK_TOOL_PROFILE_LIGHT },
+
+  { "jellyfin_refresh_boxsets",
+    "Refresh the boxsets of one Jellyfin library: Addons.ExecuteAddon on "
+    "plugin.video.jellyfin with mode refreshboxsets, taking the 32-hex "
+    "Jellyfin library id. Returns { \"library_id\", \"mode\": "
+    "\"refreshboxsets\" }.",
+    schema_jellyfin_library, handler_jellyfin_library, "refreshboxsets",
+    out_schema_jellyfin_mode, MK_TOOL_PROFILE_LIGHT },
+
+  { "jellyfin_library_repair",
+    "Repair one Jellyfin library: Addons.ExecuteAddon on plugin.video.jellyfin "
+    "with mode repairlib, taking the 32-hex Jellyfin library id. Removes and "
+    "re-adds that library. Returns { \"library_id\", \"mode\": "
+    "\"repairlib\" }.",
+    schema_jellyfin_library, handler_jellyfin_library, "repairlib",
+    out_schema_jellyfin_mode, MK_TOOL_PROFILE_ADMIN },
+
+  { "jellyfin_library_remove",
+    "Remove one Jellyfin library from Kodi: Addons.ExecuteAddon on "
+    "plugin.video.jellyfin with mode removelib, taking the 32-hex Jellyfin "
+    "library id. Returns { \"library_id\", \"mode\": \"removelib\" }.",
+    schema_jellyfin_library, handler_jellyfin_library, "removelib",
+    out_schema_jellyfin_mode, MK_TOOL_PROFILE_ADMIN },
+
+  { "library_clean",
+    "Clean the video and audio libraries: remove items whose files no longer "
+    "exist (VideoLibrary.Clean and AudioLibrary.Clean in one call). Returns "
+    "{ \"video\": true, \"audio\": true }.",
+    schema_instance_only, handler_library_maintenance, "clean",
+    out_schema_library_maintenance, MK_TOOL_PROFILE_ADMIN },
+
+  { "library_remove_item",
+    "Remove one item from the library by kind and Kodi id: "
+    "VideoLibrary.RemoveMovie, RemoveEpisode, RemoveTVShow or "
+    "RemoveMusicVideo. Not undoable. Returns { \"kind\", \"id\" }.",
+    schema_library_remove_item, handler_library_remove_item, NULL,
+    out_schema_remove_item, MK_TOOL_PROFILE_ADMIN },
+
+  { "addons_list",
+    "List the installed addons (Addons.GetAddons), or the details of one "
+    "addon (Addons.GetAddonDetails) when addonid is given. Rows carry "
+    "addonid, name, enabled, version and, for details, description/author/"
+    "summary. Returns { \"total\", \"addons\": [ … ] }.",
+    schema_addons_list, handler_addons_list, NULL,
+    out_schema_addons_list, MK_TOOL_PROFILE_ADMIN },
+
+  { "addon_set_enabled",
+    "Enable or disable one addon: Addons.SetAddonEnabled. Returns { "
+    "\"addonid\", \"enabled\" }.",
+    schema_addon_set_enabled, handler_addon_set_enabled, NULL,
+    out_schema_addon_enabled, MK_TOOL_PROFILE_ADMIN },
+
+  { "addon_execute",
+    "Execute one addon with an optional params string: Addons.ExecuteAddon. "
+    "Returns { \"addonid\", \"result\": <Kodi's raw reply> }.",
+    schema_addon_execute, handler_addon_execute, NULL,
+    out_schema_addon_execute, MK_TOOL_PROFILE_ADMIN },
+
+  { "settings_get",
+    "Read Kodi settings: one setting's value by id (Settings.GetSettingValue), "
+    "or all settings (Settings.GetSettings) when id is omitted. Rows { "
+    "\"id\", \"value\", \"label\"?, \"type\"? }. Returns { \"total\", "
+    "\"settings\": [ … ] }.",
+    schema_settings_get, handler_settings_get, NULL,
+    out_schema_settings, MK_TOOL_PROFILE_ADMIN },
+
+  { "settings_set",
+    "Change one Kodi setting's value: Settings.SetSettingValue. Returns { "
+    "\"id\", \"value\" }.",
+    schema_settings_set, handler_settings_set, NULL,
+    out_schema_setting_set, MK_TOOL_PROFILE_ADMIN },
+
+  { "system_power",
+    "Power action on the box: System.Reboot, System.Shutdown, System.Suspend, "
+    "System.Hibernate or Application.Quit (action: reboot/shutdown/suspend/"
+    "hibernate/quit). Returns { \"action\" }.",
+    schema_system_power, handler_system_power, NULL,
+    out_schema_power, MK_TOOL_PROFILE_ADMIN },
 
   /* ---- Escape hatch — raw JSON-RPC passthrough, opt-in per instance
    *      (gated by `allow_rpc`). ---- */
@@ -6792,7 +7701,7 @@ static const MkToolDef mk_tool_defs[] = {
            "(allow_rpc in the server config, set by hand only).",
     /* No out_schema: the result is Kodi's raw reply, verbatim — there is no
      * fixed shape to declare, and it need not even be an object. */
-    schema_rpc, handler_rpc, NULL, NULL },
+    schema_rpc, handler_rpc, NULL, NULL, MK_TOOL_PROFILE_NONE },
 };
 
 /**
@@ -6811,6 +7720,22 @@ find_tool (const char *name)
     if (g_strcmp0 (def->name, name) == 0)
       return def;
   return NULL;
+}
+
+static const char *
+profile_name (MkProfile profile)
+{
+  return profile == MK_PROFILE_ADMIN ? "admin" : "light";
+}
+
+static gboolean
+tool_offered (const MkToolDef *def, MkProfile profile)
+{
+  if (def->profile == MK_TOOL_PROFILE_NONE)
+    return FALSE;
+  if (def->profile == MK_TOOL_PROFILE_LIGHT)
+    return TRUE;
+  return profile == MK_PROFILE_ADMIN;
 }
 
 /* ---- Result shaping -------------------------------------------------------- */
@@ -7198,6 +8123,7 @@ mk_tools_new (MkConfig *config, MkKodi *kodi)
   self->config = config;
   self->kodi = kodi;
   self->history = mk_history_new (NULL);
+  self->profile = mk_config_get_profile (config);
   return self;
 }
 
@@ -7227,7 +8153,12 @@ guint
 mk_tools_count (MkTools *self)
 {
   g_return_val_if_fail (self != NULL, 0);
-  return G_N_ELEMENTS (mk_tool_defs);
+  guint n = 0;
+  const MkToolDef *end = mk_tool_defs + G_N_ELEMENTS (mk_tool_defs);
+  for (const MkToolDef *def = mk_tool_defs; def < end; def++)
+    if (tool_offered (def, self->profile))
+      n++;
+  return n;
 }
 
 /**
@@ -7251,6 +8182,8 @@ mk_tools_list (MkTools *self)
   const MkToolDef *end = mk_tool_defs + G_N_ELEMENTS (mk_tool_defs);
   for (const MkToolDef *def = mk_tool_defs; def < end; def++)
     {
+      if (!tool_offered (def, self->profile))
+        continue;
       json_builder_begin_object (b);
       json_builder_set_member_name (b, "name");
       json_builder_add_string_value (b, def->name);
@@ -7304,6 +8237,15 @@ mk_tools_call (MkTools     *self,
       g_set_error (error, MK_TOOLS_ERROR, MK_TOOLS_ERROR_UNKNOWN_TOOL,
                    "unknown tool: %s", name);
       return NULL;
+    }
+
+  if (!tool_offered (def, self->profile))
+    {
+      g_autofree char *msg = g_strdup_printf (
+        "tool \"%s\" is not available in the \"%s\" profile", name,
+        profile_name (self->profile));
+      g_autofree char *text = error_text (msg, NULL, NULL);
+      return make_result (text, NULL, TRUE);
     }
 
   if (def->handler == NULL)

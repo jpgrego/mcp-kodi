@@ -51,6 +51,14 @@ void        mk_instance_free (MkInstance *inst);
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC (MkInstance, mk_instance_free)
 
+typedef enum
+{
+  MK_PROFILE_LIGHT,
+  MK_PROFILE_ADMIN,
+} MkProfile;
+
+#define MK_CONFIG_PROFILE_ENV "MCP_KODI_PROFILE"
+
 /* The config object: a set of named instances plus the chosen default. */
 typedef struct _MkConfig MkConfig;
 
@@ -99,6 +107,9 @@ guint        mk_config_instance_count (MkConfig *self);
 /* Sorted list of instance names; free the list (not the strings) with
  * g_list_free(). */
 GList       *mk_config_instance_names (MkConfig *self);
+
+MkProfile    mk_config_get_profile (MkConfig *self);
+void         mk_config_set_profile (MkConfig *self, MkProfile profile);
 
 G_END_DECLS
 

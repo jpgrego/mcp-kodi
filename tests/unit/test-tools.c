@@ -404,6 +404,167 @@ case_snapshot_progress_and_item (void)
   mk_config_free (cfg);
 }
 
+static MkTools *
+make_tools_profile (MkProfile profile, MkConfig **out_cfg, MkKodi **out_kodi)
+{
+  stub_kodi_reset ();
+  stub_history_reset ();
+
+  MkConfig *cfg = mk_config_new ();
+  mk_config_set_profile (cfg, profile);
+  mk_config_set_instance (cfg, "default",
+                          mk_instance_new ("Test Box", "127.0.0.1:8080",
+                                           NULL, "http", FALSE, FALSE));
+  mk_config_set_default (cfg, "default");
+
+  MkKodi *kodi = mk_kodi_new (cfg);
+  MkTools *tools = mk_tools_new (cfg, kodi);
+
+  *out_cfg = cfg;
+  *out_kodi = kodi;
+  return tools;
+}
+
+static gboolean
+list_has (JsonNode *list, const char *name)
+{
+  JsonArray *arr = json_node_get_array (list);
+  for (guint i = 0; i < json_array_get_length (arr); i++)
+    {
+      JsonObject *e = json_array_get_object_element (arr, i);
+      if (e != NULL &&
+          g_strcmp0 (json_object_get_string_member (e, "name"), name) == 0)
+        return TRUE;
+    }
+  return FALSE;
+}
+
+static void
+case_profile_light_tools (void)
+{
+  MkConfig *cfg;
+  MkKodi *kodi;
+  MkTools *tools = make_tools_profile (MK_PROFILE_LIGHT, &cfg, &kodi);
+
+  g_autoptr (JsonNode) list = mk_tools_list (tools);
+  MK_CHECK_INT_EQ (json_array_get_length (json_node_get_array (list)),
+                   mk_tools_count (tools));
+
+  static const char *const light[] = {
+    "play", "pause", "stop", "skipnext", "skipprevious", "mute", "unmute",
+    "volume", "nowplaying", "searchmedia", "contributors", "playfile",
+    "queue", "getplaylist", "dropplaylists", "notify", "history",
+    "audio_and_subtitle_info", "set_audio_and_subtitle",
+    "playfile_with_audio_and_subtitle", "library_scan",
+    "jellyfin_library_sync", "jellyfin_refresh_boxsets", NULL
+  };
+  for (gsize i = 0; light[i] != NULL; i++)
+    MK_CHECK (list_has (list, light[i]));
+  MK_CHECK_INT_EQ (json_array_get_length (json_node_get_array (list)),
+                   G_N_ELEMENTS (light) - 1);
+
+  MK_CHECK (!list_has (list, "instances"));
+  MK_CHECK (!list_has (list, "rpc"));
+
+  mk_tools_free (tools);
+  mk_kodi_free (kodi);
+  mk_config_free (cfg);
+}
+
+static void
+case_profile_admin_tools (void)
+{
+  MkConfig *cfg;
+  MkKodi *kodi;
+  MkTools *tools = make_tools_profile (MK_PROFILE_ADMIN, &cfg, &kodi);
+
+  g_autoptr (JsonNode) list = mk_tools_list (tools);
+  MK_CHECK_INT_EQ (json_array_get_length (json_node_get_array (list)),
+                   mk_tools_count (tools));
+
+  static const char *const admin_only[] = {
+    "instances", "jellyfin_library_repair", "jellyfin_library_remove",
+    "library_clean", "library_remove_item", "addons_list",
+    "addon_set_enabled", "addon_execute", "settings_get", "settings_set",
+    "system_power", NULL
+  };
+  for (gsize i = 0; admin_only[i] != NULL; i++)
+    MK_CHECK (list_has (list, admin_only[i]));
+
+  /* light tools remain available under admin. */
+  MK_CHECK (list_has (list, "play"));
+  MK_CHECK (list_has (list, "library_scan"));
+
+  MK_CHECK (!list_has (list, "rpc"));
+  MK_CHECK_INT_EQ (json_array_get_length (json_node_get_array (list)),
+                   23 + 11);
+
+  mk_tools_free (tools);
+  mk_kodi_free (kodi);
+  mk_config_free (cfg);
+}
+
+static void
+case_profile_gating_calls (void)
+{
+  MkConfig *cfg;
+  MkKodi *kodi;
+  MkTools *tools = make_tools_profile (MK_PROFILE_LIGHT, &cfg, &kodi);
+
+  GError *error = NULL;
+  g_autoptr (JsonNode) res =
+    mk_tools_call (tools, "instances", NULL, &error);
+  MK_CHECK (error == NULL);
+  MK_CHECK (res != NULL);
+  if (res != NULL)
+    {
+      JsonObject *o = json_node_get_object (res);
+      MK_CHECK (json_object_get_boolean_member (o, "isError"));
+      JsonArray *content = json_object_get_array_member (o, "content");
+      JsonObject *c0 = json_array_get_object_element (content, 0);
+      const char *text = json_object_get_string_member (c0, "text");
+      MK_CHECK (text != NULL && strstr (text, "not available") != NULL
+                && strstr (text, "light") != NULL);
+    }
+  MK_CHECK_INT_EQ (stub_kodi_methods->len, 0);
+
+  g_autoptr (JsonNode) res2 = mk_tools_call (tools, "rpc", NULL, &error);
+  MK_CHECK (error == NULL);
+  MK_CHECK (res2 != NULL);
+  if (res2 != NULL)
+    MK_CHECK (json_object_get_boolean_member (json_node_get_object (res2),
+                                              "isError"));
+
+  mk_tools_free (tools);
+  mk_kodi_free (kodi);
+  mk_config_free (cfg);
+
+  tools = make_tools_profile (MK_PROFILE_ADMIN, &cfg, &kodi);
+
+  g_autoptr (JsonNode) an =
+    json_from_string ("{ \"action\": \"get\" }", NULL);
+  MK_CHECK (an != NULL);
+  g_autoptr (JsonNode) res3 =
+    mk_tools_call (tools, "instances", json_node_get_object (an), &error);
+  MK_CHECK (error == NULL);
+  MK_CHECK (res3 != NULL);
+  if (res3 != NULL)
+    MK_CHECK (!json_object_get_boolean_member (json_node_get_object (res3),
+                                               "isError"));
+  MK_CHECK_INT_EQ (stub_kodi_methods->len, 0);
+
+  g_autoptr (JsonNode) res4 = mk_tools_call (tools, "rpc", NULL, &error);
+  MK_CHECK (error == NULL);
+  MK_CHECK (res4 != NULL);
+  if (res4 != NULL)
+    MK_CHECK (json_object_get_boolean_member (json_node_get_object (res4),
+                                              "isError"));
+
+  mk_tools_free (tools);
+  mk_kodi_free (kodi);
+  mk_config_free (cfg);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -416,6 +577,9 @@ main (int argc, char **argv)
     { "artist-all-empty-omitted",    case_artist_all_empty_is_omitted },
     { "noop-routes-through-stub",    case_noop_routes_through_stub },
     { "snapshot-progress-and-item",  case_snapshot_progress_and_item },
+    { "profile-light-tools",         case_profile_light_tools },
+    { "profile-admin-tools",         case_profile_admin_tools },
+    { "profile-gating-calls",        case_profile_gating_calls },
   };
   return mk_test_run (argc, argv, cases, G_N_ELEMENTS (cases));
 }

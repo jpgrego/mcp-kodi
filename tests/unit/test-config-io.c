@@ -563,6 +563,44 @@ case_save_rename_onto_dir (void)
   rm_tree (dir);
 }
 
+static void
+case_profile_env (void)
+{
+  clear_kodi_env ();
+  g_unsetenv ("MCP_KODI_PROFILE");
+
+  g_autoptr (GError) err = NULL;
+  g_autofree char *dir = g_dir_make_tmp ("mk-config-test-XXXXXX", &err);
+  MK_CHECK (dir != NULL);
+  g_autofree char *path = g_build_filename (dir, "config.json", NULL);
+
+  g_autoptr (MkConfig) cfg = mk_config_load (path, &err);
+  MK_CHECK (cfg != NULL);
+  MK_CHECK (err == NULL);
+  MK_CHECK (mk_config_get_profile (cfg) == MK_PROFILE_LIGHT);
+
+  g_setenv ("MCP_KODI_PROFILE", "admin", TRUE);
+  g_autoptr (MkConfig) admin = mk_config_load (path, &err);
+  MK_CHECK (admin != NULL);
+  MK_CHECK (mk_config_get_profile (admin) == MK_PROFILE_ADMIN);
+
+  g_setenv ("MCP_KODI_PROFILE", "ADMIN", TRUE);
+  g_autoptr (MkConfig) upper = mk_config_load (path, &err);
+  MK_CHECK (upper != NULL);
+  MK_CHECK (mk_config_get_profile (upper) == MK_PROFILE_ADMIN);
+
+  g_setenv ("MCP_KODI_PROFILE", "bogus", TRUE);
+  g_autoptr (MkConfig) bad = mk_config_load (path, &err);
+  MK_CHECK (bad == NULL);
+  MK_CHECK (err != NULL);
+  if (err != NULL)
+    MK_CHECK (g_error_matches (err, MK_CONFIG_ERROR,
+                               MK_CONFIG_ERROR_INVALID));
+
+  g_unsetenv ("MCP_KODI_PROFILE");
+  cleanup (path, dir);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -581,6 +619,7 @@ main (int argc, char **argv)
     { "load-sole-instance-is-default",  case_load_sole_instance_is_default },
     { "save-unwritable-dir",            case_save_unwritable_dir },
     { "save-rename-onto-dir",           case_save_rename_onto_dir },
+    { "profile-env",                    case_profile_env },
   };
   return mk_test_run (argc, argv, cases, G_N_ELEMENTS (cases));
 }

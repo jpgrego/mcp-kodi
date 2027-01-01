@@ -72,10 +72,13 @@ main (int argc, char **argv)
     }
 
   const char *default_name = mk_config_get_default (cfg);
-  g_printerr ("%s %s — config loaded: %u instance(s), default=%s\n",
+  g_printerr ("%s %s — config loaded: %u instance(s), default=%s, "
+              "profile=%s\n",
               PACKAGE_NAME, mk_build_id (),
               mk_config_instance_count (cfg),
-              default_name ? default_name : "(none yet)");
+              default_name ? default_name : "(none yet)",
+              mk_config_get_profile (cfg) == MK_PROFILE_ADMIN ? "admin"
+                                                              : "light");
 
   g_autoptr (MkKodi) kodi = mk_kodi_new (cfg);
   g_autoptr (MkTools) tools = mk_tools_new (cfg, kodi);
