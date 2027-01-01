@@ -1,0 +1,132 @@
+#!/bin/sh
+# Functional test for the tool profiles.
+#
+# The server's tool surface is fixed at start by MCP_KODI_PROFILE: "light"
+# (the everyday tools) or "admin" (light plus the maintenance tools). The rpc
+# escape hatch is offered by no profile. This test drives the real binary over
+# its MCP stdio transport and asserts, per profile: the exact tools/list
+# membership, the call gating (a tool outside the profile is a clean tool
+# error, never a protocol error and never a Kodi call), and that a bad
+# MCP_KODI_PROFILE value fails the server at startup instead of silently
+# falling back.
+#
+# No live Kodi is needed: tools/list and the gate refuse before any Kodi
+# request. The one live-shaped check (a light tool under admin reaching the
+# Kodi layer) only asserts the error is NOT the profile gate.
+#
+# Preconditions (else the test SKIPs, automake exit 77):
+#   - jq on PATH
+#   - the mcp-kodi binary built
+#
+# Exit: 0 all assertions passed · 1 a failure · 77 skipped.
+
+set -u
+
+. "$(dirname "$0")/lib.sh"
+
+command -v jq >/dev/null 2>&1 || skip "jq not found"
+MCP=$(find_binary) || skip "mcp-kodi binary not built"
+
+# ---- talking to the server under test (MCP over stdio) --------------------
+# One invocation per call (the server exits on stdin EOF); env -i scrubs the
+# environment so only the profile we set is seen.
+list_tools () { # profile -> space-separated tool names
+  printf '%s\n%s\n' \
+    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}' \
+    '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
+    | env -i PATH="$PATH" MCP_KODI_PROFILE="$1" "$MCP" 2>/dev/null \
+    | jq -r 'select(.id==2) | .result.tools[].name' | tr '\n' ' '
+}
+
+call_tool () { # profile name arguments-json -> tool result object
+  printf '%s\n%s\n' \
+    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}' \
+    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"$2\",\"arguments\":$3}}" \
+    | env -i PATH="$PATH" MCP_KODI_PROFILE="$1" "$MCP" 2>/dev/null \
+    | jq -c 'select(.id==2) | .result'
+}
+
+# Exact membership: TRUE when NAME is one of the space-separated NAMES.
+has () {
+  case " $2 " in *" $1 "*) return 0 ;; *) return 1 ;; esac
+}
+
+echo "profiles functional test: binary $MCP"
+
+# ===========================================================================
+# 1. The light profile: the everyday tools plus the three new library/Jellyfin
+#    tools; no instances, no rpc.
+# ===========================================================================
+echo "-- light profile tool list"
+light=$(list_tools light)
+for t in play pause stop skipnext skipprevious mute unmute volume nowplaying \
+         searchmedia contributors playfile queue getplaylist dropplaylists \
+         notify history audio_and_subtitle_info set_audio_and_subtitle \
+         playfile_with_audio_and_subtitle library_scan jellyfin_library_sync \
+         jellyfin_refresh_boxsets
+do
+  if has "$t" "$light"; then ok "light lists $t"; else no "light lists $t"; fi
+done
+if has instances "$light"; then no "light omits instances"; else ok "light omits instances"; fi
+if has rpc "$light"; then no "light omits rpc"; else ok "light omits rpc"; fi
+eq "light tool count" 23 "$(printf '%s' "$light" | wc -w)"
+
+# ===========================================================================
+# 2. The admin profile: light plus the maintenance tools and instances; still
+#    no rpc.
+# ===========================================================================
+echo "-- admin profile tool list"
+admin=$(list_tools admin)
+for t in instances jellyfin_library_repair jellyfin_library_remove \
+         library_clean library_remove_item addons_list addon_set_enabled \
+         addon_execute settings_get settings_set system_power
+do
+  if has "$t" "$admin"; then ok "admin lists $t"; else no "admin lists $t"; fi
+done
+if has play "$admin"; then ok "admin keeps the light tools"; else no "admin keeps the light tools"; fi
+if has library_scan "$admin"; then ok "admin keeps library_scan"; else no "admin keeps library_scan"; fi
+if has rpc "$admin"; then no "admin omits rpc"; else ok "admin omits rpc"; fi
+eq "admin tool count" 34 "$(printf '%s' "$admin" | wc -w)"
+
+# ===========================================================================
+# 3. Call gating: a tool outside the profile is a clean tool error naming the
+#    profile, and makes no Kodi call. A tool inside the profile reaches the
+#    Kodi layer (its error there is NOT the profile gate).
+# ===========================================================================
+echo "-- call gating"
+b=$(call_tool light instances '{"action":"get"}')
+eq       "light calling instances is an error" true "$(res_err "$b")"
+contains "light gate names the profile"        "light" "$(g "$(res_body "$b")" '.error')"
+contains "light gate says not available"       "not available" "$(g "$(res_body "$b")" '.error')"
+
+b=$(call_tool light library_clean '{}')
+eq       "light calling library_clean is an error" true "$(res_err "$b")"
+contains "light gate on library_clean names it"    "library_clean" "$(g "$(res_body "$b")" '.error')"
+
+b=$(call_tool light rpc '{}')
+eq       "light calling rpc is an error" true "$(res_err "$b")"
+contains "rpc gate under light names the profile"  "light" "$(g "$(res_body "$b")" '.error')"
+
+b=$(call_tool admin rpc '{}')
+eq       "admin calling rpc is an error" true "$(res_err "$b")"
+contains "rpc gate under admin names the profile"  "admin" "$(g "$(res_body "$b")" '.error')"
+
+b=$(call_tool admin instances '{"action":"get"}')
+eq "admin calling instances works" false "$(res_err "$b")"
+
+b=$(call_tool admin volume '{}')
+is_true "admin volume reaches Kodi, not the gate" \
+        "$(j "$(res_body "$b")" '(.error // "") | test("not available") | not')"
+
+# ===========================================================================
+# 4. A bad MCP_KODI_PROFILE value fails the server at startup.
+# ===========================================================================
+echo "-- bad profile value"
+err=$(printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
+  | env -i PATH="$PATH" MCP_KODI_PROFILE=bogus "$MCP" 2>&1 >/dev/null)
+rc=$?
+eq "invalid profile exits non-zero" 1 "$rc"
+contains "startup error names the variable" "MCP_KODI_PROFILE" "$err"
+
+mk_tally "profiles functional test"

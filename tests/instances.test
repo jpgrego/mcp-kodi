@@ -54,7 +54,7 @@ inst () { # arguments-json -> tool result object
   printf '%s\n%s\n' \
     '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}' \
     "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"instances\",\"arguments\":$1}}" \
-    | env -i PATH="$PATH" XDG_CONFIG_HOME="$WORK/cfg" "$MCP" 2>/dev/null \
+    | env -i PATH="$PATH" XDG_CONFIG_HOME="$WORK/cfg" MCP_KODI_PROFILE=admin "$MCP" 2>/dev/null \
     | jq -c 'select(.id==2) | .result'
 }
 

@@ -42,7 +42,7 @@ mkdir -p "$WORK/cfg/mcp-kodi"
 # Feed raw lines (one per argument) to the server, env-scrubbed, and echo
 # whatever it writes back on stdout (zero or more response lines).
 raw () { # line... -> server output
-  printf '%s\n' "$@" | env -i PATH="$PATH" XDG_CONFIG_HOME="$WORK/cfg" \
+  printf '%s\n' "$@" | env -i PATH="$PATH" XDG_CONFIG_HOME="$WORK/cfg" MCP_KODI_PROFILE=admin \
                          XDG_STATE_HOME="$WORK/state" "$MCP" 2>/dev/null
 }
 lines () { printf '%s' "$1" | grep -c .; } # response -> number of reply lines

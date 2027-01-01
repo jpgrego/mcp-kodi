@@ -48,7 +48,7 @@ mcp_call () { # tool arguments-json -> tool result object
   printf '%s\n%s\n' \
     '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}' \
     "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}" \
-    | env -i PATH="$PATH" XDG_CONFIG_HOME="$WORK/cfg" "$MCP" 2>/dev/null \
+    | env -i PATH="$PATH" XDG_CONFIG_HOME="$WORK/cfg" MCP_KODI_PROFILE=admin "$MCP" 2>/dev/null \
     | jq -c 'select(.id==2) | .result'
 }
 emsg () { g "$(res_body "$1")" '.error // ""'; }  # the error message, or ""
@@ -90,10 +90,6 @@ contains  "names missing message" "message" "$(emsg "$b")"
 b=$(mcp_call playfile '{}')
 rejected  "playfile without file is rejected" "$b"
 contains  "names the missing file" "file" "$(emsg "$b")"
-
-b=$(mcp_call rpc '{}')
-rejected  "rpc without method is rejected" "$b"
-contains  "names the missing method" "method" "$(emsg "$b")"
 
 b=$(mcp_call searchmedia '{}')
 rejected  "searchmedia without type is rejected" "$b"

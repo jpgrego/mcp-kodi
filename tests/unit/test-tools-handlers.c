@@ -67,6 +67,27 @@ free_tools (MkTools *tools, MkConfig *cfg, MkKodi *kodi)
   mk_config_free (cfg);
 }
 
+static MkTools *
+make_tools_admin (MkConfig **out_cfg, MkKodi **out_kodi)
+{
+  stub_kodi_reset ();
+  stub_history_reset ();
+
+  MkConfig *cfg = mk_config_new ();
+  mk_config_set_profile (cfg, MK_PROFILE_ADMIN);
+  mk_config_set_instance (cfg, "default",
+                          mk_instance_new ("Test Box", "127.0.0.1:8080",
+                                           NULL, "http", FALSE, FALSE));
+  mk_config_set_default (cfg, "default");
+
+  MkKodi *kodi = mk_kodi_new (cfg);
+  MkTools *tools = mk_tools_new (cfg, kodi);
+
+  *out_cfg = cfg;
+  *out_kodi = kodi;
+  return tools;
+}
+
 /* True if the stub recorded a call to METHOD. */
 static gboolean
 called (const char *method)
@@ -90,6 +111,21 @@ params_of (const char *method)
     if (strcmp (g_ptr_array_index (stub_kodi_methods, i), method) == 0)
       return g_ptr_array_index (stub_kodi_params, i);
   return NULL;
+}
+
+static gboolean
+params_any_carry (const char *method, const char *needle)
+{
+  if (stub_kodi_methods == NULL)
+    return FALSE;
+  for (guint i = 0; i < stub_kodi_methods->len; i++)
+    {
+      const char *p = g_ptr_array_index (stub_kodi_params, i);
+      if (strcmp (g_ptr_array_index (stub_kodi_methods, i), method) == 0 &&
+          p != NULL && strstr (p, needle) != NULL)
+        return TRUE;
+    }
+  return FALSE;
 }
 
 /* True if the first call to METHOD carried NEEDLE somewhere in its compact
@@ -2697,7 +2733,6 @@ case_rpc_allowed (void)
   MkKodi *kodi;
   MkTools *tools = make_tools (&cfg, &kodi);
 
-  /* On the allow_rpc instance the raw Kodi result is returned verbatim. */
   stub_kodi_set_response ("Custom.Method", "{ \"answer\": 42 }");
 
   g_autoptr (JsonNode) an =
@@ -2710,12 +2745,13 @@ case_rpc_allowed (void)
 
   gboolean is_error = TRUE;
   g_autoptr (JsonNode) payload = envelope_payload (res, &is_error);
-  MK_CHECK (!is_error);
+  MK_CHECK (is_error);
   if (payload != NULL && JSON_NODE_HOLDS_OBJECT (payload))
-    MK_CHECK_INT_EQ (
-      json_object_get_int_member (json_node_get_object (payload), "answer"), 42);
+    MK_CHECK (strstr (
+      json_object_get_string_member (json_node_get_object (payload), "error"),
+      "not available") != NULL);
 
-  MK_CHECK (called ("Custom.Method"));
+  MK_CHECK_INT_EQ (stub_kodi_methods->len, 0);
 
   g_clear_error (&error);
   free_tools (tools, cfg, kodi);
@@ -2728,7 +2764,7 @@ case_instances_get (void)
 {
   MkConfig *cfg;
   MkKodi *kodi;
-  MkTools *tools = make_tools (&cfg, &kodi);
+  MkTools *tools = make_tools_admin (&cfg, &kodi);
 
   g_autoptr (JsonNode) an = args_node ("{ \"action\": \"get\" }");
   GError *error = NULL;
@@ -3353,6 +3389,452 @@ case_reconcile_skips (void)
     }
 }
 
+#define HEX32 "0123456789abcdef0123456789abcdef"
+
+static JsonNode *
+call_payload (MkTools *tools, const char *tool, const char *args_json,
+              gboolean *is_error)
+{
+  g_autoptr (JsonNode) an = args_node (args_json);
+  GError *error = NULL;
+  g_autoptr (JsonNode) res =
+    mk_tools_call (tools, tool, json_node_get_object (an), &error);
+  MK_CHECK (error == NULL);
+  g_clear_error (&error);
+  return envelope_payload (res, is_error);
+}
+
+static void
+case_library_scan (void)
+{
+  MkConfig *cfg;
+  MkKodi *kodi;
+  MkTools *tools = make_tools (&cfg, &kodi);
+
+  gboolean is_error = TRUE;
+  g_autoptr (JsonNode) p = call_payload (tools, "library_scan", "{}",
+                                         &is_error);
+  MK_CHECK (!is_error);
+  MK_CHECK (p != NULL && JSON_NODE_HOLDS_OBJECT (p));
+  if (p != NULL && JSON_NODE_HOLDS_OBJECT (p))
+    {
+      JsonObject *o = json_node_get_object (p);
+      MK_CHECK (json_object_get_boolean_member (o, "video"));
+      MK_CHECK (json_object_get_boolean_member (o, "audio"));
+    }
+
+  MK_CHECK (called ("VideoLibrary.Scan"));
+  MK_CHECK (called ("AudioLibrary.Scan"));
+  MK_CHECK (!called ("VideoLibrary.Clean"));
+
+  free_tools (tools, cfg, kodi);
+}
+
+static void
+case_library_clean (void)
+{
+  MkConfig *cfg;
+  MkKodi *kodi;
+  MkTools *tools = make_tools_admin (&cfg, &kodi);
+
+  gboolean is_error = TRUE;
+  g_autoptr (JsonNode) p = call_payload (tools, "library_clean", "{}",
+                                         &is_error);
+  MK_CHECK (!is_error);
+  MK_CHECK (p != NULL && JSON_NODE_HOLDS_OBJECT (p));
+
+  MK_CHECK (called ("VideoLibrary.Clean"));
+  MK_CHECK (called ("AudioLibrary.Clean"));
+  MK_CHECK (!called ("VideoLibrary.Scan"));
+
+  free_tools (tools, cfg, kodi);
+}
+
+static void
+case_jellyfin_sync (void)
+{
+  MkConfig *cfg;
+  MkKodi *kodi;
+  MkTools *tools = make_tools (&cfg, &kodi);
+
+  gboolean is_error = TRUE;
+  g_autofree char *args =
+    g_strdup_printf ("{ \"library_id\": \"%s\" }", HEX32);
+  g_autoptr (JsonNode) p =
+    call_payload (tools, "jellyfin_library_sync", args, &is_error);
+  MK_CHECK (!is_error);
+  MK_CHECK (p != NULL && JSON_NODE_HOLDS_OBJECT (p));
+  if (p != NULL && JSON_NODE_HOLDS_OBJECT (p))
+    {
+      JsonObject *o = json_node_get_object (p);
+      MK_CHECK_STR_EQ (json_object_get_string_member (o, "library_id"),
+                       HEX32);
+      JsonArray *modes = json_object_get_array_member (o, "modes");
+      MK_CHECK_INT_EQ (json_array_get_length (modes), 2);
+      MK_CHECK_STR_EQ (json_array_get_string_element (modes, 0), "synclib");
+      MK_CHECK_STR_EQ (json_array_get_string_element (modes, 1), "updatelib");
+    }
+
+  MK_CHECK_INT_EQ (call_count ("Addons.ExecuteAddon"), 2);
+  MK_CHECK (params_any_carry ("Addons.ExecuteAddon", "mode=synclib"));
+  MK_CHECK (params_any_carry ("Addons.ExecuteAddon", "mode=updatelib"));
+  MK_CHECK (params_carry ("Addons.ExecuteAddon", "plugin.video.jellyfin"));
+  MK_CHECK (params_carry ("Addons.ExecuteAddon", HEX32));
+
+  free_tools (tools, cfg, kodi);
+}
+
+static void
+case_jellyfin_single_mode (void)
+{
+  MkConfig *cfg;
+  MkKodi *kodi;
+  MkTools *tools = make_tools (&cfg, &kodi);
+
+  gboolean is_error = TRUE;
+  g_autofree char *args =
+    g_strdup_printf ("{ \"library_id\": \"%s\" }", HEX32);
+  g_autoptr (JsonNode) p =
+    call_payload (tools, "jellyfin_refresh_boxsets", args, &is_error);
+  MK_CHECK (!is_error);
+  if (p != NULL && JSON_NODE_HOLDS_OBJECT (p))
+    MK_CHECK_STR_EQ (
+      json_object_get_string_member (json_node_get_object (p), "mode"),
+      "refreshboxsets");
+  MK_CHECK_INT_EQ (call_count ("Addons.ExecuteAddon"), 1);
+  MK_CHECK (params_carry ("Addons.ExecuteAddon", "mode=refreshboxsets"));
+
+  free_tools (tools, cfg, kodi);
+
+  tools = make_tools_admin (&cfg, &kodi);
+  is_error = TRUE;
+  g_autoptr (JsonNode) p2 =
+    call_payload (tools, "jellyfin_library_repair", args, &is_error);
+  MK_CHECK (!is_error);
+  if (p2 != NULL && JSON_NODE_HOLDS_OBJECT (p2))
+    MK_CHECK_STR_EQ (json_object_get_string_member (json_node_get_object (p2),
+                                                    "mode"),
+                     "repairlib");
+  MK_CHECK (params_any_carry ("Addons.ExecuteAddon", "mode=repairlib"));
+
+  is_error = TRUE;
+  g_autoptr (JsonNode) p3 =
+    call_payload (tools, "jellyfin_library_remove", args, &is_error);
+  MK_CHECK (!is_error);
+  if (p3 != NULL && JSON_NODE_HOLDS_OBJECT (p3))
+    MK_CHECK_STR_EQ (json_object_get_string_member (json_node_get_object (p3),
+                                                    "mode"),
+                     "removelib");
+  MK_CHECK (params_any_carry ("Addons.ExecuteAddon", "mode=removelib"));
+
+  free_tools (tools, cfg, kodi);
+}
+
+static void
+case_jellyfin_bad_library_id (void)
+{
+  MkConfig *cfg;
+  MkKodi *kodi;
+  MkTools *tools = make_tools (&cfg, &kodi);
+
+  gboolean is_error = FALSE;
+  g_autoptr (JsonNode) p =
+    call_payload (tools, "jellyfin_library_sync", "{ \"library_id\": "
+                 "\"xyz\" }", &is_error);
+  MK_CHECK (is_error);
+  if (p != NULL && JSON_NODE_HOLDS_OBJECT (p))
+    MK_CHECK (strstr (json_object_get_string_member (json_node_get_object (p),
+                                                      "error"),
+                      "library_id") != NULL);
+  MK_CHECK_INT_EQ (stub_kodi_methods->len, 0);
+
+  free_tools (tools, cfg, kodi);
+}
+
+static void
+case_library_remove_item (void)
+{
+  MkConfig *cfg;
+  MkKodi *kodi;
+  MkTools *tools = make_tools_admin (&cfg, &kodi);
+
+  gboolean is_error = TRUE;
+  g_autoptr (JsonNode) p =
+    call_payload (tools, "library_remove_item",
+                  "{ \"kind\": \"movie\", \"id\": 7 }", &is_error);
+  MK_CHECK (!is_error);
+  if (p != NULL && JSON_NODE_HOLDS_OBJECT (p))
+    {
+      JsonObject *o = json_node_get_object (p);
+      MK_CHECK_STR_EQ (json_object_get_string_member (o, "kind"), "movie");
+      MK_CHECK_INT_EQ (json_object_get_int_member (o, "id"), 7);
+    }
+  MK_CHECK (called ("VideoLibrary.RemoveMovie"));
+  MK_CHECK (params_carry ("VideoLibrary.RemoveMovie", "\"movieid\":7"));
+
+  is_error = TRUE;
+  g_autoptr (JsonNode) p2 =
+    call_payload (tools, "library_remove_item",
+                  "{ \"kind\": \"tvshow\", \"id\": 9 }", &is_error);
+  MK_CHECK (!is_error);
+  MK_CHECK (called ("VideoLibrary.RemoveTVShow"));
+  MK_CHECK (params_carry ("VideoLibrary.RemoveTVShow", "\"tvshowid\":9"));
+
+  is_error = FALSE;
+  g_autoptr (JsonNode) p3 =
+    call_payload (tools, "library_remove_item", "{ \"kind\": \"bogus\" }",
+                  &is_error);
+  MK_CHECK (is_error);
+
+  free_tools (tools, cfg, kodi);
+}
+
+static void
+case_addons_list (void)
+{
+  MkConfig *cfg;
+  MkKodi *kodi;
+  MkTools *tools = make_tools_admin (&cfg, &kodi);
+
+  stub_kodi_set_response (
+    "Addons.GetAddons",
+    "{ \"addons\": ["
+    "    { \"name\": "
+    "\"Jellyfin\", \"enabled\": true, \"version\": \"2.0.10\" },"
+    "    { \"name\": "
+    "\"Old One\", \"enabled\": false, \"version\": \"1.0\" },"
+    "    { \"name\": "
+    "\"Another\", \"enabled\": true, \"version\": \"3.0\" } ] }");
+
+  gboolean is_error = TRUE;
+  g_autoptr (JsonNode) p = call_payload (tools, "addons_list", "{}", &is_error);
+  MK_CHECK (!is_error);
+  if (p != NULL && JSON_NODE_HOLDS_OBJECT (p))
+    {
+      JsonObject *o = json_node_get_object (p);
+      MK_CHECK_INT_EQ (json_object_get_int_member (o, "total"), 3);
+      MK_CHECK_INT_EQ (
+        json_array_get_length (json_object_get_array_member (o, "addons")),
+        3);
+    }
+
+  is_error = TRUE;
+  g_autoptr (JsonNode) p2 =
+    call_payload (tools, "addons_list", "{ \"enabled\": true }", &is_error);
+  MK_CHECK (!is_error);
+  if (p2 != NULL && JSON_NODE_HOLDS_OBJECT (p2))
+    {
+      JsonObject *o = json_node_get_object (p2);
+      MK_CHECK_INT_EQ (json_object_get_int_member (o, "total"), 2);
+    }
+
+  stub_kodi_set_response (
+    "Addons.GetAddonDetails",
+    "{ \"addonid\": \"plugin.video.jellyfin\", \"name\": \"Jellyfin\","
+    "  \"enabled\": true, \"version\": \"2.0.10\","
+    "  \"description\": \"Jellyfin addon\" }");
+  is_error = TRUE;
+  g_autoptr (JsonNode) p3 =
+    call_payload (tools, "addons_list",
+                  "{ \"addonid\": \"plugin.video.jellyfin\" }", &is_error);
+  MK_CHECK (!is_error);
+  if (p3 != NULL && JSON_NODE_HOLDS_OBJECT (p3))
+    {
+      JsonObject *o = json_node_get_object (p3);
+      MK_CHECK_INT_EQ (json_object_get_int_member (o, "total"), 1);
+      JsonObject *row =
+        json_array_get_object_element (json_object_get_array_member (o,
+                                                                    "addons"),
+                                       0);
+      MK_CHECK (row != NULL);
+      if (row != NULL)
+        {
+          MK_CHECK_STR_EQ (json_object_get_string_member (row, "addonid"),
+                           "plugin.video.jellyfin");
+          MK_CHECK_STR_EQ (json_object_get_string_member (row, "description"),
+                           "Jellyfin addon");
+        }
+    }
+  MK_CHECK (called ("Addons.GetAddonDetails"));
+
+  free_tools (tools, cfg, kodi);
+}
+
+static void
+case_addon_set_enabled (void)
+{
+  MkConfig *cfg;
+  MkKodi *kodi;
+  MkTools *tools = make_tools_admin (&cfg, &kodi);
+
+  gboolean is_error = TRUE;
+  g_autoptr (JsonNode) p =
+    call_payload (tools, "addon_set_enabled",
+                  "{ \"addonid\": \"plugin.video.jellyfin\","
+                  " \"enabled\": false }", &is_error);
+  MK_CHECK (!is_error);
+  if (p != NULL && JSON_NODE_HOLDS_OBJECT (p))
+    {
+      JsonObject *o = json_node_get_object (p);
+      MK_CHECK_STR_EQ (json_object_get_string_member (o, "addonid"),
+                       "plugin.video.jellyfin");
+      MK_CHECK (!json_object_get_boolean_member (o, "enabled"));
+    }
+  MK_CHECK (called ("Addons.SetAddonEnabled"));
+  MK_CHECK (params_carry ("Addons.SetAddonEnabled", "\"enabled\":false"));
+
+  is_error = FALSE;
+  g_autoptr (JsonNode) p2 =
+    call_payload (tools, "addon_set_enabled",
+                  "{ \"addonid\": \"plugin.video.jellyfin\" }", &is_error);
+  MK_CHECK (is_error);
+
+  free_tools (tools, cfg, kodi);
+}
+
+static void
+case_addon_execute (void)
+{
+  MkConfig *cfg;
+  MkKodi *kodi;
+  MkTools *tools = make_tools_admin (&cfg, &kodi);
+
+  stub_kodi_set_response ("Addons.ExecuteAddon", "{ \"ok\": true }");
+
+  gboolean is_error = TRUE;
+  g_autoptr (JsonNode) p =
+    call_payload (tools, "addon_execute",
+                  "{ \"addonid\": \"plugin.video.jellyfin\","
+                  " \"params\": \"mode=synclib\" }", &is_error);
+  MK_CHECK (!is_error);
+  if (p != NULL && JSON_NODE_HOLDS_OBJECT (p))
+    {
+      JsonObject *o = json_node_get_object (p);
+      MK_CHECK_STR_EQ (json_object_get_string_member (o, "addonid"),
+                       "plugin.video.jellyfin");
+      JsonObject *r = json_object_get_object_member (o, "result");
+      MK_CHECK (r != NULL);
+      if (r != NULL)
+        MK_CHECK (json_object_get_boolean_member (r, "ok"));
+    }
+  MK_CHECK (called ("Addons.ExecuteAddon"));
+  MK_CHECK (params_carry ("Addons.ExecuteAddon", "mode=synclib"));
+
+  free_tools (tools, cfg, kodi);
+}
+
+static void
+case_settings_get (void)
+{
+  MkConfig *cfg;
+  MkKodi *kodi;
+  MkTools *tools = make_tools_admin (&cfg, &kodi);
+
+  stub_kodi_set_response (
+    "Settings.GetSettings",
+    "{ \"settings\": ["
+    "    { \"id\": \"a\", \"value\": true, \"label\": \"A\" },"
+    "    { \"id\": \"b\", \"value\": 3 } ] }");
+  stub_kodi_set_response (
+    "Settings.GetSettingValue",
+    "{ \"settings\": [ { \"id\": \"a\", \"value\": true } ] }");
+
+  gboolean is_error = TRUE;
+  g_autoptr (JsonNode) p = call_payload (tools, "settings_get", "{}", &is_error);
+  MK_CHECK (!is_error);
+  if (p != NULL && JSON_NODE_HOLDS_OBJECT (p))
+    {
+      JsonObject *o = json_node_get_object (p);
+      MK_CHECK_INT_EQ (json_object_get_int_member (o, "total"), 2);
+    }
+  MK_CHECK (called ("Settings.GetSettings"));
+
+  is_error = TRUE;
+  g_autoptr (JsonNode) p2 =
+    call_payload (tools, "settings_get", "{ \"id\": \"a\" }", &is_error);
+  MK_CHECK (!is_error);
+  if (p2 != NULL && JSON_NODE_HOLDS_OBJECT (p2))
+    {
+      JsonObject *o = json_node_get_object (p2);
+      MK_CHECK_INT_EQ (json_object_get_int_member (o, "total"), 1);
+      JsonObject *row =
+        json_array_get_object_element (json_object_get_array_member (o,
+                                                                    "settings"),
+                                       0);
+      MK_CHECK (row != NULL);
+      if (row != NULL)
+        MK_CHECK_STR_EQ (json_object_get_string_member (row, "id"), "a");
+    }
+  MK_CHECK (called ("Settings.GetSettingValue"));
+  MK_CHECK (params_carry ("Settings.GetSettingValue", "\"setting\":\"a\""));
+
+  free_tools (tools, cfg, kodi);
+}
+
+static void
+case_settings_set (void)
+{
+  MkConfig *cfg;
+  MkKodi *kodi;
+  MkTools *tools = make_tools_admin (&cfg, &kodi);
+
+  gboolean is_error = TRUE;
+  g_autoptr (JsonNode) p =
+    call_payload (tools, "settings_set",
+                  "{ \"id\": \"a\", \"value\": false }", &is_error);
+  MK_CHECK (!is_error);
+  if (p != NULL && JSON_NODE_HOLDS_OBJECT (p))
+    {
+      JsonObject *o = json_node_get_object (p);
+      MK_CHECK_STR_EQ (json_object_get_string_member (o, "id"), "a");
+      MK_CHECK (!json_object_get_boolean_member (o, "value"));
+    }
+  MK_CHECK (called ("Settings.SetSettingValue"));
+  MK_CHECK (params_carry ("Settings.SetSettingValue", "\"setting\":\"a\""));
+  MK_CHECK (params_carry ("Settings.SetSettingValue", "\"value\":false"));
+
+  is_error = FALSE;
+  g_autoptr (JsonNode) p2 =
+    call_payload (tools, "settings_set", "{ \"id\": \"a\" }", &is_error);
+  MK_CHECK (is_error);
+
+  free_tools (tools, cfg, kodi);
+}
+
+static void
+case_system_power (void)
+{
+  MkConfig *cfg;
+  MkKodi *kodi;
+  MkTools *tools = make_tools_admin (&cfg, &kodi);
+
+  gboolean is_error = TRUE;
+  g_autoptr (JsonNode) p =
+    call_payload (tools, "system_power", "{ \"action\": \"reboot\" }",
+                  &is_error);
+  MK_CHECK (!is_error);
+  if (p != NULL && JSON_NODE_HOLDS_OBJECT (p))
+    MK_CHECK_STR_EQ (json_object_get_string_member (json_node_get_object (p),
+                                                    "action"),
+                     "reboot");
+  MK_CHECK (called ("System.Reboot"));
+
+  is_error = TRUE;
+  g_autoptr (JsonNode) p2 =
+    call_payload (tools, "system_power", "{ \"action\": \"quit\" }",
+                  &is_error);
+  MK_CHECK (!is_error);
+  MK_CHECK (called ("Application.Quit"));
+
+  is_error = FALSE;
+  g_autoptr (JsonNode) p3 =
+    call_payload (tools, "system_power", "{ \"action\": \"bogus\" }",
+                  &is_error);
+  MK_CHECK (is_error);
+
+  free_tools (tools, cfg, kodi);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -3425,6 +3907,18 @@ main (int argc, char **argv)
     { "reconcile-ambiguous-left-unknown", case_reconcile_ambiguous_left_unknown },
     { "reconcile-lookup-failure-skipped", case_reconcile_lookup_failure_skipped },
     { "reconcile-skips",         case_reconcile_skips },
+    { "library-scan",            case_library_scan },
+    { "library-clean",           case_library_clean },
+    { "jellyfin-sync",           case_jellyfin_sync },
+    { "jellyfin-single-mode",    case_jellyfin_single_mode },
+    { "jellyfin-bad-library-id", case_jellyfin_bad_library_id },
+    { "library-remove-item",     case_library_remove_item },
+    { "addons-list",             case_addons_list },
+    { "addon-set-enabled",       case_addon_set_enabled },
+    { "addon-execute",           case_addon_execute },
+    { "settings-get",            case_settings_get },
+    { "settings-set",            case_settings_set },
+    { "system-power",            case_system_power },
   };
   return mk_test_run (argc, argv, cases, G_N_ELEMENTS (cases));
 }
